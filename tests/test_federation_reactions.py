@@ -233,7 +233,7 @@ class TestFederationInboundTokenLookup:
         user_client.reactions_remove.assert_not_called()
         assert all("xoxp" not in str(v) for v in body.values())
 
-    def test_direct_inbound_without_token_does_not_probe(self):
+    def test_direct_inbound_without_token_uses_destination_bot(self):
         body = {
             "kind": "reaction",
             "post_id": "post-1",
@@ -253,23 +253,36 @@ class TestFederationInboundTokenLookup:
         )
         workspace = SimpleNamespace(id=55, team_id="T_TGT")
         post_meta = SimpleNamespace(ts=123.456)
+        bot_client = MagicMock()
+        bot_client.auth_test.return_value = {"user_id": "U_BOT"}
 
         with (
-            patch.object(federation_api, "_resolve_channel_for_federated", return_value=(sync_channel, workspace)),
-            patch.object(federation_api, "_get_post_records", return_value=[post_meta]),
+            patch.object(
+                federation_api,
+                "_resolve_channel_for_federated",
+                return_value=(sync_channel, workspace),
+            ),
+            patch.object(
+                federation_api,
+                "_get_post_records",
+                return_value=[post_meta],
+            ),
             patch.object(federation_api, "_source_stub_id", return_value=99),
-            patch("helpers.sync_apply.get_active_sync_channel", side_effect=lambda sc: sc),
+            patch(
+                "helpers.sync_apply.get_active_sync_channel",
+                side_effect=lambda sc: sc,
+            ),
             patch("helpers.reaction._mapped_user_for_target", return_value=None),
             patch("helpers.reaction.get_user_token", return_value=None),
-            patch("helpers.reaction.get_bot_token") as get_bot_token,
-            patch("helpers.reaction.WebClient") as web_client,
+            patch("helpers.reaction.get_bot_token", return_value="xoxb-bot"),
+            patch("helpers.reaction.WebClient", return_value=bot_client),
         ):
             status, resp = federation_api.handle_message_react(body, fed_ws)
 
         assert status == 200
-        assert resp["applied"] == 0
-        get_bot_token.assert_not_called()
-        web_client.assert_not_called()
+        assert resp["applied"] == 1
+        bot_client.reactions_add.assert_called_once()
+        bot_client.chat_postMessage.assert_not_called()
 
     def test_off_inbound_unreact_does_not_delete_notices(self):
         body = {
