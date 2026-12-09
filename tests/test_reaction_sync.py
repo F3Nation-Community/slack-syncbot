@@ -299,17 +299,19 @@ class TestApplyDirect:
         get_bot_token.assert_not_called()
         user_client.chat_postMessage.assert_not_called()
 
-    def test_direct_only_no_token_skips_without_probe(self):
+    def test_direct_only_no_token_uses_destination_bot(self):
         source = _sync_channel()
         target = _sync_channel(constants.REACTION_STYLE_DIRECT_ONLY, channel_id="C_TGT")
         workspace = SimpleNamespace(id=2, team_id="T_TGT")
         post_meta = SimpleNamespace(ts=100.0)
+        bot_client = MagicMock()
+        bot_client.auth_test.return_value = {"user_id": "U_BOT"}
 
         with (
             patch("helpers.reaction.get_user_token", return_value=None),
             patch("helpers.reaction._mapped_user_for_target", return_value="U_MAPPED"),
-            patch("helpers.reaction.get_bot_token") as get_bot_token,
-            patch("helpers.reaction.WebClient") as web_client,
+            patch("helpers.reaction.get_bot_token", return_value="xoxb-bot") as get_bot_token,
+            patch("helpers.reaction.WebClient", return_value=bot_client),
         ):
             result, notice = _apply(
                 source_sync_channel=source,
@@ -318,10 +320,15 @@ class TestApplyDirect:
                 target_workspace=workspace,
             )
 
-        assert result == "skipped"
+        assert result == "direct"
         assert notice is None
-        get_bot_token.assert_not_called()
-        web_client.assert_not_called()
+        get_bot_token.assert_called_once()
+        bot_client.reactions_add.assert_called_once_with(
+            channel="C_TGT",
+            timestamp="100.000000",
+            name="thumbsup",
+        )
+        bot_client.chat_postMessage.assert_not_called()
 
     def test_direct_remove_reactions_remove_only(self):
         source = _sync_channel()
