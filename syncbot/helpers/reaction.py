@@ -12,7 +12,7 @@ from db import DbManager, schemas
 from helpers.conversations import get_user_token
 from helpers.core import safe_get
 from helpers.reaction_notice import build_reaction_notice_post_id, delete_notices_for_unreact
-from helpers.slack_api import get_thread_root_ts, get_user_info, slack_error_code
+from helpers.slack_api import get_own_bot_user_id, get_thread_root_ts, get_user_info, slack_error_code
 from helpers.sync_participation import channel_subscribes
 from helpers.user_action_echo import (
     post_meta_ts,
@@ -313,6 +313,63 @@ def _apply_direct_reaction(
         return "failed", None
 
 
+def _apply_bot_direct_reaction(
+    *,
+    action: str,
+    reaction: str,
+    target_workspace: schemas.Workspace,
+    channel_id: str,
+    target_ts: str,
+    target_bot_client,
+) -> tuple[ApplyResult, schemas.PostMeta | None]:
+    """Apply a direct reaction with the destination workspace bot token."""
+    client = target_bot_client()
+
+    try:
+        if action == "add":
+            client.reactions_add(
+                channel=channel_id,
+                timestamp=target_ts,
+                name=reaction,
+            )
+        else:
+            client.reactions_remove(
+                channel=channel_id,
+                timestamp=target_ts,
+                name=reaction,
+            )
+
+        bot_user_id = get_own_bot_user_id(client)
+        _remember_native_reaction(
+            team_id=target_workspace.team_id,
+            user_id=bot_user_id,
+            action=action,
+            channel_id=channel_id,
+            target_ts=target_ts,
+            reaction=reaction,
+        )
+        return "direct", None
+
+    except SlackApiError as exc:
+        error_code = _slack_error_code(exc)
+
+        if action == "add" and error_code in _IDEMPOTENT_ADD_ERRORS:
+            return "direct", None
+
+        if action == "remove" and error_code == "no_reaction":
+            return "skipped", None
+
+        if error_code == "invalid_name":
+            return "skipped", None
+
+        log_warning(
+            "reaction_bot_direct_failed",
+            channel_id=channel_id,
+            error=error_code or str(exc),
+        )
+        return "failed", None
+
+
 def _apply_hybrid_reaction(
     *,
     action: str,
@@ -488,6 +545,28 @@ def apply_reaction_to_target(
                     padded_event_ts,
                 )
             return direct
+
+    if not user_token and style == constants.REACTION_STYLE_DIRECT_ONLY:
+        bot_direct = _apply_bot_direct_reaction(
+            action=action,
+            reaction=reaction,
+            target_workspace=target_workspace,
+            channel_id=channel_id,
+            target_ts=target_ts,
+            target_bot_client=target_bot_client,
+        )
+
+        if padded_event_ts and source_user_id and bot_direct[0] != "failed":
+            remember_reaction_event_ts(
+                target_workspace.team_id,
+                source_user_id,
+                channel_id,
+                target_ts,
+                reaction,
+                padded_event_ts,
+            )
+
+        return bot_direct
 
     if style == constants.REACTION_STYLE_THREADED_AND_DIRECT and resolved_user:
         display_name, icon_url = _mapped_notice_identity(
