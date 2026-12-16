@@ -485,3 +485,70 @@ class UserActionEcho(BaseClass, GetDBClass):
 
     def get_id():
         return UserActionEcho.id
+
+
+class AttendanceEvent(BaseClass, GetDBClass):
+    """A workout/backblast event used for attendance tracking."""
+
+    __tablename__ = "attendance_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "source_channel_id",
+            "source_message_ts",
+            name="uq_attendance_events_source",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id"), nullable=False)
+    source_channel_id = Column(String(100), nullable=False)
+    source_message_ts = Column(String(32), nullable=False)
+    event_date = Column(DateTime, nullable=False)
+    ao_name = Column(String(200), nullable=True)
+    event_type = Column(String(20), nullable=False, default="local")
+    q_slack_user_id = Column(String(100), nullable=True)
+    created_at = Column(DateTime, nullable=False)
+
+    workspace = relationship("Workspace", backref="attendance_events")
+
+    def get_id():
+        return AttendanceEvent.id
+
+
+class AttendanceEntry(BaseClass, GetDBClass):
+    """One PAX attendance record linked to an attendance event."""
+
+    __tablename__ = "attendance_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "attendance_event_id",
+            "slack_user_id",
+            name="uq_attendance_entries_event_user",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    attendance_event_id = Column(
+        Integer,
+        ForeignKey("attendance_events.id"),
+        nullable=False,
+    )
+    workspace_id = Column(
+        Integer,
+        ForeignKey("workspaces.id"),
+        nullable=False,
+    )
+    slack_user_id = Column(String(100), nullable=False)
+    display_name = Column(String(200), nullable=True)
+    is_q = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, nullable=False)
+
+    attendance_event = relationship(
+        "AttendanceEvent",
+        backref="attendance_entries",
+    )
+    workspace = relationship("Workspace")
+
+    def get_id():
+        return AttendanceEntry.id

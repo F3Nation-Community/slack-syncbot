@@ -216,3 +216,52 @@ def home_viewer_user_ids(team_id: str | None) -> list[str]:
         if uid not in out:
             out.append(uid)
     return out[: constants.HOME_VIEWER_USER_IDS_CAP]
+
+def attendance_local_channel_ids(team_id: str | None) -> list[str]:
+    """Return Slack channel IDs configured for local attendance collection."""
+    workspace_id = _workspace_id_for_team(team_id)
+    if workspace_id is None:
+        return []
+
+    raw = get_raw_workspace_setting(
+        workspace_id,
+        constants.SETTING_ATTENDANCE_LOCAL_CHANNEL_IDS,
+    )
+    if not raw:
+        return []
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        log_warning(
+            "workspace_setting_unparseable",
+            workspace_id=workspace_id,
+            setting_key=constants.SETTING_ATTENDANCE_LOCAL_CHANNEL_IDS,
+        )
+        return []
+
+    if not isinstance(parsed, list):
+        return []
+
+    return [
+        channel_id
+        for channel_id in parsed
+        if isinstance(channel_id, str) and channel_id.startswith("C")
+    ]
+
+
+def attendance_downrange_channel_id(team_id: str | None) -> str | None:
+    """Return the Slack channel ID configured for Downrange attendance."""
+    workspace_id = _workspace_id_for_team(team_id)
+    if workspace_id is None:
+        return None
+
+    raw = get_raw_workspace_setting(
+        workspace_id,
+        constants.SETTING_ATTENDANCE_DOWNRANGE_CHANNEL_ID,
+    )
+    if not raw:
+        return None
+
+    channel_id = raw.strip()
+    return channel_id if channel_id.startswith("C") else None

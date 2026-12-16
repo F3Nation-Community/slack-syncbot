@@ -11,6 +11,18 @@ from db import DbManager, schemas
 from db.event_claims import run_claimed
 from handlers._common import EventContext
 from helpers.sync_lifecycle import leave_channel_without_sync
+from helpers.attendance import (
+    add_attendance_entry,
+    create_attendance_event,
+    find_workspace_pax,
+    parse_downrange_post,
+    parse_local_backblast,
+)
+from helpers.workspace_settings import (
+    attendance_downrange_channel_id,
+    attendance_local_channel_ids,
+)
+
 from logger import emit_metric, log_debug, log_error, log_info
 from slack import orm
 
@@ -214,6 +226,118 @@ def _attachment_image_url(att: dict) -> str | None:
         if isinstance(blk, dict) and blk.get("type") == "image" and blk.get("image_url"):
             return str(blk["image_url"])
     return None
+
+def _record_attendance_from_message(
+    ctx: EventContext,
+    logger: Logger,
+) -> None:
+    """Record attendance when the message channel is configured for it."""
+    channel_id = ctx.get("channel_id")
+    team_id = ctx.get("team_id")
+    source_ts = ctx.get("ts")
+    message_text = ctx.get("msg_text") or ""
+
+    if not channel_id or not team_id or not source_ts:
+        return
+
+    if "Backblast!" not in message_text and "Cross-posted from" not in message_text:
+        return
+
+    local_channel_ids = set(attendance_local_channel_ids(team_id))
+    downrange_channel_id = attendance_downrange_channel_id(team_id)
+
+    if channel_id != downrange_channel_id and channel_id not in local_channel_ids:
+        return
+
+    workspace = DbManager.get_record(schemas.Workspace, id=team_id)
+    if workspace is None:
+        logger.warning(
+            "Attendance workspace could not be resolved: %s",
+            team_id,
+        )
+        return
+
+    if channel_id == downrange_channel_id:
+        parsed = parse_downrange_post(message_text)
+        if parsed is None:
+            return
+
+        pax = find_workspace_pax(
+            workspace_id=workspace.id,
+            pax_name=parsed["pax_name"],
+        )
+        if pax is None:
+            logger.warning(
+                "Downrange PAX could not be matched: %s",
+                parsed["pax_name"],
+            )
+            return
+
+        attendance_event = create_attendance_event(
+            workspace_id=workspace.id,
+            source_channel_id=channel_id,
+            source_message_ts=source_ts,
+            event_date=parsed["event_date"],
+            ao_name=parsed["ao_name"],
+            event_type=parsed["event_type"],
+            q_slack_user_id=pax.slack_user_id if parsed["is_q"] else None,
+        )
+
+        add_attendance_entry(
+            attendance_event_id=attendance_event.id,
+            workspace_id=workspace.id,
+            slack_user_id=pax.slack_user_id,
+            display_name=(
+                pax.display_name
+                or pax.real_name
+                or parsed["pax_name"]
+            ),
+            is_q=parsed["is_q"],
+        )
+        return
+
+    parsed = parse_local_backblast(message_text)
+    if parsed is None:
+        return
+
+    q_user_ids = parsed["q_user_ids"]
+
+    attendance_event = create_attendance_event(
+        workspace_id=workspace.id,
+        source_channel_id=channel_id,
+        source_message_ts=source_ts,
+        event_date=parsed["event_date"],
+        ao_name=parsed["ao_name"],
+        event_type=parsed["event_type"],
+        q_slack_user_id=next(iter(q_user_ids), None),
+    )
+
+    for pax_user_id in parsed["pax_user_ids"]:
+        directory_records = DbManager.find_records(
+            schemas.UserDirectory,
+            [
+                schemas.UserDirectory.workspace_id == workspace.id,
+                schemas.UserDirectory.slack_user_id == pax_user_id,
+                schemas.UserDirectory.deleted_at.is_(None),
+            ],
+        )
+        pax = directory_records[0] if directory_records else None
+
+        display_name = pax_user_id
+        if pax is not None:
+            display_name = (
+                pax.display_name
+                or pax.real_name
+                or pax_user_id
+            )
+
+        add_attendance_entry(
+            attendance_event_id=attendance_event.id,
+            workspace_id=workspace.id,
+            slack_user_id=pax_user_id,
+            display_name=display_name,
+            is_q=pax_user_id in q_user_ids,
+        )
 
 
 def _handle_new_post(
@@ -659,6 +783,9 @@ def respond_to_message_event(
         user_id = ctx.get("user_id")
         ts = ctx.get("ts")
         team_id = ctx.get("team_id")
+
+        _record_attendance_from_message(ctx, logger)
+
         if not helpers.has_channel_sync(channel_id):
             if user_id:
                 workspace = DbManager.get_record(schemas.Workspace, id=team_id) if team_id else None

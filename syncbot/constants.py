@@ -66,6 +66,9 @@ ENABLE_UNSIGNED_IMPORT = "ENABLE_UNSIGNED_IMPORT"
 # Setting keys as stored in the instance_settings table.
 SETTING_ALLOW_PRIVATE_CHANNELS = "allow_private_channels"
 SETTING_EXTRA_MANAGER_USER_IDS = "extra_manager_user_ids"
+SETTING_ATTENDANCE_LOCAL_CHANNEL_IDS = "attendance_local_channel_ids"
+SETTING_ATTENDANCE_DOWNRANGE_CHANNEL_ID = "attendance_downrange_channel_id"
+
 # Internal: last Home viewers for post-deploy views.publish. Not a Settings field.
 SETTING_HOME_VIEWER_USER_IDS = "home_viewer_user_ids"
 HOME_VIEWER_USER_IDS_CAP = 20
