@@ -592,7 +592,7 @@ class TestRewriteContentBlocksRichText:
         from helpers.message_blocks import rewrite_content_blocks
 
         url = "https://workspace-a.slack.com/archives/CSRC123/p1234567890123456"
-        label = "message in #announcements (Workspace A)"
+        label = "Message in #announcements (Workspace A)"
         sources = (
             {"type": "link", "url": url},
             {
@@ -625,7 +625,7 @@ class TestRewriteContentBlocksRichText:
         from helpers.message_blocks import rewrite_content_blocks
 
         url = "https://workspace-a.slack.com/archives/CSRC123/p1234567890123456"
-        label = "message in #announcements (Workspace A)"
+        label = "Message in #announcements (Workspace A)"
         blocks = _rich_text({"type": "link", "url": url, "text": url})
         out = rewrite_content_blocks(
             blocks,
@@ -639,7 +639,7 @@ class TestRewriteContentBlocksRichText:
         from helpers.message_blocks import rewrite_content_blocks
 
         url = "https://workspace-a.slack.com/archives/CSRC123/p1234567890123456"
-        label = "message in #announcements (Workspace A)"
+        label = "Message in #announcements (Workspace A)"
         blocks = _rich_text({"type": "text", "text": f"see {url} ok"})
         out = rewrite_content_blocks(
             blocks,

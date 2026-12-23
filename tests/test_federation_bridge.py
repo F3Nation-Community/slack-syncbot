@@ -1695,6 +1695,23 @@ def _inbound_edit_patches(stack, **apply):
     return stack.enter_context(patch("federation.api.apply_target", **apply))
 
 
+def test_inbound_edit_gets_its_files_from_disk():
+    from federation.api import handle_message_edit
+    from helpers.sync_apply import ApplyOutcome
+
+    ref = {"sha256": "ab" * 32, "size": 4, "name": "photo.png", "slack_file_id": "F0PHOTO123"}
+    body = {"kind": "message", "action": "edit", "post_id": "p1", "channel_id": "C1", "text": "see", "file_refs": [ref]}
+    with ExitStack() as stack:
+        apply = _inbound_edit_patches(stack, return_value=ApplyOutcome(applied=True))
+        stack.enter_context(patch("federation.files.materialize_file", return_value="/tmp/sb-file-photo"))
+        stack.enter_context(patch("federation.api.pin_hashed_file"))
+        status, resp = handle_message_edit(body, SimpleNamespace(id=7, instance_id="a" * 64))
+
+    assert (status, resp["ok"]) == (200, True)
+    refs = apply.call_args.args[0]["file_refs"]
+    assert (refs[0]["path"], refs[0]["slack_file_id"]) == ("/tmp/sb-file-photo", "F0PHOTO123")
+
+
 @pytest.mark.parametrize("action", ["edit", "delete"])
 def test_an_inbound_edit_or_delete_that_raises_answers_ok_false(action):
     from federation import api as federation_api

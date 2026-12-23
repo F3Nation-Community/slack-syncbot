@@ -35,6 +35,10 @@ _STREAM_CHUNK = 8192
 # request timeout is what ends it.
 _TIER3_PER_MINUTE = 50
 _SHARE_LOOKUP_INTERVAL_S = 60 / _TIER3_PER_MINUTE
+# files.info is Tier 4: 100+ per minute. Slack takes about 2 to 3 seconds on a photo.
+# The limit leaves a connected instance time to answer inside the sender's 30 seconds.
+_FILE_READY_INTERVAL_S = 1
+_FILE_READY_TIMEOUT_S = 15
 
 _HASHED_PREFIX = "/tmp/sb-file-"
 _LAMBDA_LRU_BYTES = 200 * 1024 * 1024
@@ -438,6 +442,7 @@ def upload_files_to_slack(
     reply_broadcast: bool = False,
     after_upload: Callable | None = None,
     after_share_ts: Callable | None = None,
+    share: bool = True,
 ) -> tuple[dict | None, str | None]:
     """Upload one or more local files directly to a Slack channel.
 
@@ -495,8 +500,9 @@ def upload_files_to_slack(
 
         complete_kwargs: dict = {
             "files": [{"id": item["file_id"], "title": item["title"]} for item in prepared],
-            "channel_id": channel_id,
         }
+        if share:
+            complete_kwargs["channel_id"] = channel_id
         if blocks:
             complete_kwargs["blocks"] = json.dumps(blocks)
         elif initial_comment:
@@ -508,6 +514,8 @@ def upload_files_to_slack(
         if thread_ts:
             complete_kwargs["thread_ts"] = thread_ts
         res = slack_client.files_completeUploadExternal(**complete_kwargs)
+        if not share:
+            return res, None
 
         msg_ts = _extract_file_message_ts(slack_client, res, channel_id, thread_ts=thread_ts)
         if after_share_ts and msg_ts:
@@ -518,6 +526,33 @@ def upload_files_to_slack(
     except Exception as e:
         log_error("file_share_failed", reason="upload_failed", channel_id=channel_id, error=str(e))
         raise
+
+
+def get_ready_file_types(bot_token: str, file_ids: list[str]) -> dict[str, str]:
+    """Mimetype of each uploaded file, once Slack has processed it.
+
+    ``files.completeUploadExternal`` answers before Slack is done. Until then the
+    file's ``mimetype`` is blank, and Slack refuses a block that names the file
+    (``invalid slack file``). A file still blank at the time limit is left out.
+    """
+    client = WebClient(bot_token)
+    ready: dict[str, str] = {}
+    waiting = list(dict.fromkeys(file_ids))
+    deadline = _time.monotonic() + _FILE_READY_TIMEOUT_S
+    while waiting and _time.monotonic() < deadline:
+        _time.sleep(_FILE_READY_INTERVAL_S)
+        for file_id in list(waiting):
+            try:
+                mimetype = (client.files_info(file=file_id).get("file") or {}).get("mimetype")
+            except Exception as e:
+                log_debug("file_ready_check_failed", file_id=file_id, error=str(e))
+                continue
+            if mimetype:
+                ready[file_id] = str(mimetype)
+                waiting.remove(file_id)
+    if waiting:
+        log_warning("file_not_ready", file_ids=waiting, waited_s=_FILE_READY_TIMEOUT_S)
+    return ready
 
 
 def _broadcast_thread_file_share(client: WebClient, channel_id: str, message_ts: str) -> None:

@@ -27,7 +27,7 @@ from helpers.envelope import (
     KIND_REACTION,
 )
 from helpers.export_import import invalidate_home_tab_caches_for_team
-from helpers.files import clear_request_file_pins
+from helpers.files import clear_request_file_pins, pin_hashed_file
 from helpers.group_roles import get_owner_team_ids_blocking_stub_pause
 from helpers.message_blocks import rewrite_attachments, rewrite_content_blocks, trim_target_blocks
 from helpers.slack_ts import slack_message_ts
@@ -1103,11 +1103,42 @@ def handle_pair(body: dict, body_str: str, headers: dict) -> tuple[int, dict]:
 # ---------------------------------------------------------------------------
 
 
+def _materialize_inbound_files(envelope: dict) -> tuple[int, dict] | None:
+    """Turn inbound ``file_refs`` into local files. ``None`` when every file is ready."""
+    from federation.files import AssembleFailed, materialize_file
+
+    declared_refs = list(envelope.get("file_refs") or [])
+    if not declared_refs:
+        return None
+    file_refs = []
+    for ref in declared_refs:
+        sha256 = ref.get("sha256") if isinstance(ref, dict) else None
+        if not sha256:
+            return 409, {"error": "incomplete_file"}
+        size = int(ref.get("size") or 0)
+        try:
+            path = materialize_file(sha256, size)
+        except AssembleFailed:
+            return 409, {"error": "assemble_failed", "sha256": sha256}
+        if not path:
+            return 409, {"error": "incomplete_file", "sha256": sha256}
+        pin_hashed_file(sha256)
+        copied = {
+            "sha256": sha256,
+            "name": ref.get("name") or "file",
+            "mimetype": ref.get("mimetype") or "application/octet-stream",
+            "size": size,
+            "path": path,
+        }
+        if ref.get("slack_file_id"):
+            copied["slack_file_id"] = str(ref.get("slack_file_id"))
+        file_refs.append(copied)
+    envelope["file_refs"] = file_refs
+    return None
+
+
 def handle_message(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
     """Apply inbound create locally."""
-    from federation.files import AssembleFailed, materialize_file
-    from helpers.files import hashed_file_path, pin_hashed_file
-
     err = _validate_fields(body, ["channel_id", "post_id", "kind", "action"])
     if err:
         return 400, {"error": err}
@@ -1147,31 +1178,9 @@ def handle_message(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
         if stub_id is not None:
             envelope["source_workspace_id"] = stub_id
 
-        declared_refs = list(envelope.get("file_refs") or [])
-        file_refs = []
-        for ref in declared_refs:
-            sha256 = ref.get("sha256") if isinstance(ref, dict) else None
-            if not sha256:
-                return 409, {"error": "incomplete_file"}
-            size = int(ref.get("size") or 0)
-            try:
-                path = materialize_file(sha256, size)
-            except AssembleFailed:
-                return 409, {"error": "assemble_failed", "sha256": sha256}
-            if not path:
-                return 409, {"error": "incomplete_file", "sha256": sha256}
-            pin_hashed_file(sha256)
-            file_refs.append(
-                {
-                    "sha256": sha256,
-                    "name": ref.get("name") or "file",
-                    "mimetype": ref.get("mimetype") or "application/octet-stream",
-                    "size": size,
-                    "path": path or hashed_file_path(sha256),
-                }
-            )
-        if declared_refs:
-            envelope["file_refs"] = file_refs
+        missing = _materialize_inbound_files(envelope)
+        if missing:
+            return missing
 
         thread_post_id = envelope.get("thread_post_id")
         thread_ts = _inbound_thread_ts(thread_post_id, sync_channel.id, target_ts=target_ts)
@@ -1247,6 +1256,9 @@ def handle_message_edit(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict
     envelope["action"] = ACTION_EDIT
     if stub_id is not None:
         envelope["source_workspace_id"] = stub_id
+    missing = _materialize_inbound_files(envelope)
+    if missing:
+        return missing
     _prepare_inbound_envelope(envelope, workspace)
 
     source_ref = _remote_source_ref(fed_ws, body, stub_id)

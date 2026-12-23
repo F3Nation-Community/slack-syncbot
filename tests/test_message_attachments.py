@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -14,22 +15,26 @@ os.environ.setdefault("DATABASE_PASSWORD", "test")
 os.environ.setdefault("DATABASE_SCHEMA", "syncbot")
 os.environ.setdefault("SLACK_BOT_TOKEN", "xoxb-0-0")
 
+import pytest  # noqa: E402
 from slack_sdk.errors import SlackApiError  # noqa: E402
 
 from federation.deliver import build_remote_envelope  # noqa: E402
 from handlers.message import _build_file_context, respond_to_message_event  # noqa: E402
 from helpers.message_blocks import (  # noqa: E402
     NOTE_COPY_DIFFERS,
+    NOTE_QUOTE_LEFT_OUT,
     append_link_lines,
     build_attachments_for_sync,
     build_content_blocks_for_sync,
+    build_share_container_blocks,
+    get_share_files,
     rewrite_attachments,
     rewrite_content_blocks,
     text_from_attachments,
 )
 from helpers.slack_api import post_message  # noqa: E402
 from helpers.slack_write import slack_write_create, slack_write_edit  # noqa: E402
-from helpers.user_map import resolve_channel_references, rewrite_envelope_channel_refs  # noqa: E402
+from helpers.user_map import rewrite_envelope_channel_refs  # noqa: E402
 from tests.event_fixtures import FORWARD_PERMALINK, forwarded_app_post_body  # noqa: E402
 
 
@@ -39,8 +44,33 @@ def _share(**overrides):
     return attachment
 
 
+def _source_photo(file_id, name, mimetype="image/jpeg"):
+    return {
+        "id": file_id,
+        "name": name,
+        "mode": "hosted",
+        "mimetype": mimetype,
+        "url_private": f"https://files.slack.com/files-pri/T0WORKSPACEA-{file_id}/{name}",
+    }
+
+
+_PDF = _source_photo("F0NOTES001", "notes.pdf", "application/pdf")
+
+
 def _card():
     return build_attachments_for_sync([_share()])[0]
+
+
+def _quote_container(blocks):
+    return next(block for block in blocks if block.get("type") == "container")
+
+
+def _quote_title(blocks):
+    return _quote_container(blocks)["rich_text_title"]["elements"][0]["elements"][0]
+
+
+def _quote_place(blocks):
+    return blocks[0]
 
 
 class TestShareCard:
@@ -49,31 +79,40 @@ class TestShareCard:
 
         assert len(cards) == 1
         card = cards[0]
-        assert set(card) == {"color", "fallback", "blocks"}
-        assert card["color"] == "D0D0D0"
-        assert card["fallback"].startswith("[November 4th, 2026 2:23 PM] Ada Lovelace (via App)")
-        header, channel_line, *body = card["blocks"]
-        assert header["type"] == "context"
-        assert header["elements"][0] == {
-            "type": "image",
-            "image_url": "https://s3-us-west-2.amazonaws.com/slack-files2/bot_icons/2026-03-25/1_48.png",
-            "alt_text": "Ada Lovelace (via App)",
+        assert set(card) == {
+            "fallback",
+            "blocks",
+            "author_user_id",
+            "author_icon",
+            "from_url",
+            "message_link",
+            "quoted_date",
         }
-        assert header["elements"][1]["text"] == (
-            f"*<{FORWARD_PERMALINK}|Ada Lovelace (via App)>*  <!date^1793823790^{{date_short_pretty}}|Nov 4, 2026>"
-        )
-        assert channel_line == {"type": "context", "elements": [{"type": "mrkdwn", "text": "Posted in <#C0GENERAL>"}]}
+        assert card["author_user_id"] == ""
+        assert not card["fallback"].startswith("[November")
+        assert "Report" in card["fallback"]
+        assert "Ada Lovelace" not in card["fallback"]
+        body = card["blocks"]
+        assert card["quoted_date"] == "Nov 4, 2026"
+        assert "Ada Lovelace" not in str(body)
+        assert FORWARD_PERMALINK not in str(body)
+        assert card["from_url"] == FORWARD_PERMALINK
+        assert card["author_icon"] == "https://s3-us-west-2.amazonaws.com/slack-files2/bot_icons/2026-03-25/1_48.png"
         assert [block["type"] for block in body] == ["section", "rich_text", "image"]
-        assert body[2] == {"type": "image", "image_url": "https://images.example.com/report.png", "alt_text": "Report"}
+        assert body[2] == {
+            "type": "image",
+            "image_url": "https://images.example.com/report.png",
+            "alt_text": "Report",
+        }
 
-    def test_a_persons_forward_from_a_dm_uses_author_name_and_has_no_channel_line(self):
+    def test_a_forward_with_only_text_quotes_it_as_a_section(self):
         share = _share(author_name="Ada Lovelace", channel_id="D0DIRECT", text="hello there", blocks=[])
         share.pop("author_subname")
 
-        header, body = build_attachments_for_sync([share])[0]["blocks"]
+        card = build_attachments_for_sync([share])[0]
 
-        assert "|Ada Lovelace>*" in header["elements"][1]["text"]
-        assert body == {"type": "section", "text": {"type": "mrkdwn", "text": "hello there"}}
+        assert card["blocks"] == [{"type": "section", "text": {"type": "mrkdwn", "text": "hello there"}}]
+        assert "Ada Lovelace" not in str(card)
 
     def test_message_blocks_are_the_body_when_the_share_has_no_blocks(self):
         rich = {
@@ -102,15 +141,16 @@ class TestShareCard:
 
         card = build_attachments_for_sync([share])[0]
 
-        assert card["blocks"][2]["text"]["text"] == "@here read this"
-        assert card["blocks"][3]["elements"][0]["elements"][0] == {"type": "text", "text": "@channel"}
-        assert card["fallback"] == "@everyone read this"
+        assert card["blocks"][0]["text"]["text"] == "@here read this"
+        assert card["blocks"][1]["elements"][0]["elements"][0] == {"type": "text", "text": "@channel"}
+        assert "<!everyone>" not in card["fallback"]
+        assert "@everyone" not in card["fallback"]
 
     def test_card_words_for_text_only_posts(self):
         words = text_from_attachments([_card()])
 
-        assert "Ada Lovelace (via App)" in words
-        assert "Posted in <#C0GENERAL>" in words
+        assert "Ada Lovelace" not in words
+        assert "<#C0GENERAL>" in words
         assert "*Report! Morning*" in words
         assert "All good." in words
         assert "Slack Conversation" not in words
@@ -233,22 +273,20 @@ def _mention_block(url, label):
 
 
 class TestForwardHandler:
-    def test_the_comment_then_the_link_then_the_card(self):
-        for comment, expected in (
-            ("", f"<{FORWARD_PERMALINK}>"),
-            ("please read", f"please read\n<{FORWARD_PERMALINK}>"),
-        ):
+    def test_a_forward_keeps_the_comment_as_its_text_and_gets_a_card(self):
+        for comment in ("", "please read"):
             mocks = _run(forwarded_app_post_body(text=comment))
 
             mocks["new_post"].assert_called_once()
             ctx = mocks["new_post"].call_args.args[3]
-            assert ctx["msg_text"] == expected
-            assert ctx["attachments"][0]["blocks"][0]["type"] == "context"
+            assert (ctx["msg_text"] or "").strip() == comment
+            assert FORWARD_PERMALINK not in (ctx["msg_text"] or "")
+            assert ctx["attachments"][0]["from_url"] == FORWARD_PERMALINK
             mention_text = mocks["handlers.message.helpers.parse_mentioned_users"].call_args.args[0]
             assert "<@U0ADA>" in mention_text
             mocks["notify"].assert_not_called()
 
-    def test_a_rich_text_comment_gets_the_link_after_it(self):
+    def test_a_rich_text_comment_stays_the_body(self):
         comment = {
             "type": "rich_text",
             "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "please read"}]}],
@@ -258,18 +296,19 @@ class TestForwardHandler:
 
         ctx = _run(body)["new_post"].call_args.args[3]
 
-        assert ctx["content_blocks"][0] == comment
-        assert ctx["content_blocks"][-1]["elements"][0]["elements"] == [{"type": "link", "url": FORWARD_PERMALINK}]
+        assert ctx["content_blocks"] == [comment]
+        assert FORWARD_PERMALINK not in str(ctx["content_blocks"])
 
-    def test_an_edited_forward_keeps_the_link_and_the_card(self):
+    def test_an_edited_forward_keeps_the_comment_and_the_card(self):
         body = forwarded_app_post_body(text="please read")
         event = body["event"]
         body["event"] = {"type": "message", "subtype": "message_changed", "channel": event["channel"], "message": event}
 
         ctx = _run(body)["edit"].call_args.args[2]
 
-        assert ctx["msg_text"] == f"please read\n<{FORWARD_PERMALINK}>"
-        assert ctx["attachments"][0]["blocks"][0]["type"] == "context"
+        assert ctx["msg_text"] == "please read"
+        assert FORWARD_PERMALINK not in ctx["msg_text"]
+        assert ctx["attachments"][0]["from_url"] == FORWARD_PERMALINK
 
     def test_a_bare_message_link_gets_the_same_card_as_a_forward(self):
         text = f"see <{FORWARD_PERMALINK}|{FORWARD_PERMALINK}>"
@@ -280,24 +319,8 @@ class TestForwardHandler:
             ctx = _run(body)[handler].call_args.args[ctx_arg]
 
             assert ctx["attachments"] == [forward_card]
+            assert ctx["msg_text"] == text
             assert ctx["msg_text"].count(FORWARD_PERMALINK) == 2
-
-    def test_the_previews_name_labels_the_link(self):
-        """The card's ``author_subname`` is noted, so the link reads like Slack's: ``{name} in #channel``."""
-        from helpers._cache import clear_all_caches
-        from helpers.user_map import _message_link_name
-
-        clear_all_caches()
-        body = _link_preview_body(
-            f"<{FORWARD_PERMALINK}|{FORWARD_PERMALINK}>",
-            [_mention_block(FORWARD_PERMALINK, FORWARD_PERMALINK)],
-            subtype="message_changed",
-        )
-
-        _run(body)
-
-        assert _message_link_name(FORWARD_PERMALINK, None) == "Ada Lovelace (via App)"
-        clear_all_caches()
 
     def test_a_link_with_the_authors_own_words_gets_no_card(self):
         text = f"see <{FORWARD_PERMALINK}|the morning report>"
@@ -315,30 +338,90 @@ class TestForwardHandler:
 
         assert len(_run(body)["new_post"].call_args.args[3]["attachments"]) == 1
 
-    def test_an_edit_does_not_download_forward_files(self):
+    def test_a_quote_image_already_downloaded_is_not_added_again(self):
         body = forwarded_app_post_body()
-        share = body["event"]["attachments"][0]
-        share["files"] = [{"id": "F0PDF", "mode": "hosted", "url_private": "https://files.slack.com/F0PDF"}]
-        event = body["event"]
-        body["event"] = {
-            "type": "message",
-            "subtype": "message_changed",
-            "channel": event["channel"],
-            "message": {**event, "ts": event["ts"]},
-        }
+        body["event"]["attachments"][0]["files"] = [_source_photo("F0PHOTO123", "photo.png", "image/png")]
+        already = [{"path": "/tmp/photo.png", "name": "photo.png", "slack_file_id": "F0PHOTO123"}]
+        with ExitStack() as stack:
+            mocks = _handler_patches(
+                stack,
+                **{"handlers.message._build_file_context": ([], already)},
+            )
+            download = stack.enter_context(patch("handlers.message._download_forward_files"))
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+
+        download.assert_not_called()
+        assert mocks["new_post"].call_args.args[5] == already
+
+    def test_an_edit_downloads_only_the_photos_its_preview_brings(self):
+        photo = _source_photo("F0PHOTO123", "photo.jpg")
+        body = _link_preview_body(f"see <{FORWARD_PERMALINK}>", subtype="message_changed")
+        body["event"]["message"]["attachments"][0]["files"] = [_PDF, photo]
+        downloaded = [{"path": "/tmp/photo.jpg", "name": "photo.jpg", "slack_file_id": "F0PHOTO123"}]
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack, **{"handlers.message._build_file_context": ([], [])})
+            download = stack.enter_context(patch("handlers.message._download_forward_files", return_value=downloaded))
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+
+        assert download.call_args.args[0] == [photo]
+        assert mocks["edit"].call_args.args[4] == downloaded
+        assert not mocks["edit"].call_args.args[2].get("files_failed")
+
+    def test_a_quoted_file_no_block_can_show_is_left_to_the_original(self):
+        """It is not downloaded, and leaving it out is not a failure the author hears about."""
+        body = forwarded_app_post_body(text="please read")
+        body["event"]["attachments"][0]["files"] = [_PDF]
         with ExitStack() as stack:
             mocks = _handler_patches(stack, **{"handlers.message._build_file_context": ([], [])})
             download = stack.enter_context(patch("handlers.message._download_forward_files"))
             respond_to_message_event(body, MagicMock(), MagicMock(), {})
 
         download.assert_not_called()
-        mocks["edit"].assert_called_once()
+        ctx = mocks["new_post"].call_args.args[3]
+        assert mocks["new_post"].call_args.args[5] == []
+        assert ctx["attachments"][0]["left_out"] is True
+        assert not ctx.get("files_failed")
+        assert ctx["msg_text"] == "please read"
 
-    def test_an_unreadable_forward_file_is_marked_and_the_card_still_posts(self):
+    @pytest.mark.parametrize("is_edit", [False, True])
+    def test_an_edit_reads_the_quotes_photos_and_not_the_messages_own(self, is_edit):
+        """The create attached the message's own files to the copy, and an edit leaves them there."""
+        own = {"type": "image", "slack_file": {"id": "F0MINE0001"}, "alt_text": "mine"}
+        body = forwarded_app_post_body(text="please read")
+        event = {**body["event"], "attachments": [_quote_with_inline_image()], "blocks": [own], "subtype": "file_share"}
+        if is_edit:
+            event = {"type": "message", "subtype": "message_changed", "channel": event["channel"], "message": event}
+        body["event"] = event
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack, **{"handlers.message._build_file_context": ([], [])})
+            stack.enter_context(patch("handlers.message._download_forward_files", return_value=[]))
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+
+        read = mocks["handlers.message._build_file_context"].call_args.kwargs["block_file_ids"]
+        assert read == (["F0PHOTO123"] if is_edit else ["F0MINE0001", "F0PHOTO123"])
+
+    def test_an_unreadable_preview_photo_on_an_edit_tells_the_author(self):
+        body = _link_preview_body(f"see <{FORWARD_PERMALINK}>", subtype="message_changed")
+        body["event"]["message"]["attachments"][0]["files"] = [_source_photo("F0PHOTO123", "photo.jpg")]
+        with ExitStack() as stack:
+            mocks = _handler_patches(
+                stack,
+                **{
+                    "handlers.message._build_file_context": ([], []),
+                    "handlers.message.helpers.download_slack_files": [],
+                    "handlers.message.helpers.get_user_token": None,
+                },
+            )
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+
+        ctx = mocks["edit"].call_args.args[2]
+        assert ctx["files_failed"] is True
+        # The note is for a new copy. An edit keeps the author's words as written.
+        assert NOTE_COPY_DIFFERS not in ctx["msg_text"]
+
+    def test_an_unreadable_forward_photo_is_marked_and_the_card_still_posts(self):
         body = forwarded_app_post_body()
-        body["event"]["attachments"][0]["files"] = [
-            {"id": "F0PDF", "mode": "hosted", "url_private": "https://files.slack.com/F0PDF"}
-        ]
+        body["event"]["attachments"][0]["files"] = [_source_photo("F0PHOTO123", "photo.jpg")]
         with ExitStack() as stack:
             mocks = _handler_patches(
                 stack,
@@ -357,12 +440,21 @@ class TestForwardHandler:
         # The one DM goes out after fan-out, from the post handler.
         mocks["notify"].assert_not_called()
 
-    def test_forward_file_falls_back_to_the_forwarders_token(self):
+    def test_an_edit_reads_a_quote_photo_that_is_only_a_file_id(self):
+        client = MagicMock()
+        client.files_info.return_value = {"file": _source_photo("F0PHOTO123", "photo.png", "image/png")}
+        body = {"event": {"type": "message", "subtype": "message_changed", "message": {"files": []}}}
+        with patch("handlers.message.helpers.download_slack_files", return_value=["downloaded"]) as download:
+            _photo_blocks, files = _build_file_context(body, client, MagicMock(), block_file_ids=["F0PHOTO123"])
+
+        client.files_info.assert_called_once_with(file="F0PHOTO123")
+        assert [item["id"] for item in download.call_args.args[0]] == ["F0PHOTO123"]
+        assert files == ["downloaded"]
+
+    def test_a_forwards_photo_falls_back_to_the_forwarders_token(self):
         body = forwarded_app_post_body()
-        body["event"]["attachments"][0]["files"] = [
-            {"id": "F0PDF", "mode": "hosted", "url_private": "https://files.slack.com/F0PDF"}
-        ]
-        downloaded = [{"path": "/tmp/report.pdf", "name": "report.pdf", "slack_file_id": "F0PDF"}]
+        body["event"]["attachments"][0]["files"] = [_source_photo("F0PHOTO123", "photo.jpg")]
+        downloaded = [{"path": "/tmp/photo.jpg", "name": "photo.jpg", "slack_file_id": "F0PHOTO123"}]
         with ExitStack() as stack:
             mocks = _handler_patches(
                 stack,
@@ -479,6 +571,7 @@ def _sync_channel():
 
 
 def _envelope(**overrides):
+    """An envelope after the origin's rewrite, the way a connected instance gets it."""
     envelope = {
         "kind": "message",
         "action": "create",
@@ -492,6 +585,11 @@ def _envelope(**overrides):
         "attachments": [_card()],
     }
     envelope.update(overrides)
+    with (
+        patch("helpers.workspace.lookup_channel_name", return_value="general"),
+        patch("helpers.user_map.resolve_workspace_name", return_value="Workspace A"),
+    ):
+        rewrite_envelope_channel_refs(envelope, MagicMock(), SimpleNamespace(id=1))
     return envelope
 
 
@@ -522,8 +620,45 @@ class TestPostingCards:
             )
 
         assert (ts, error) == ("9.0", None)
-        assert post.call_args.kwargs["attachments"] == [_card()]
+        posted = post.call_args.kwargs["blocks"]
+        container = next(block for block in posted if block.get("type") == "container")
+        title = container["rich_text_title"]["elements"][0]["elements"][0]
+        assert title["text"] == "Message"
+        assert "Ada Lovelace" not in title["text"]
+        assert "url" not in title
+        place = post.call_args.kwargs["blocks"][0]
+        assert place["type"] == "rich_text"
+        assert place["elements"][0]["elements"][0]["url"] == FORWARD_PERMALINK
+        assert place["elements"][0]["elements"][0]["text"] == "Message in #general (Workspace A)"
+        assert container["subtitle"]["text"] == "Nov 4, 2026"
+        assert "attachments" not in post.call_args.kwargs or not post.call_args.kwargs["attachments"]
         assert post.call_args.kwargs["msg_text"].strip() == ""
+
+    def test_a_mapped_quote_author_links_to_the_target_profile(self):
+        envelope = _envelope()
+        envelope["attachments"][0]["author_user_id"] = "U0SRC"
+        with ExitStack() as stack:
+            post = _write_patches(stack, [{"ts": "9.0"}])
+            stack.enter_context(
+                patch(
+                    "helpers.slack_write.get_display_name_and_icon_for_synced_message",
+                    return_value=("Ada Lovelace", "https://example.com/ada.png", True, "U0ADA"),
+                )
+            )
+            client = stack.enter_context(patch("helpers.slack_write.WebClient")).return_value
+            client.team_info.return_value = {"team": {"domain": "workspace-b"}}
+            ts, _posted_as, error = slack_write_create(
+                envelope=envelope, sync_channel=_sync_channel(), workspace=_workspace()
+            )
+
+        assert (ts, error) == ("9.0", None)
+        title = _quote_title(post.call_args.kwargs["blocks"])
+        assert title == {
+            "type": "link",
+            "url": "https://workspace-b.slack.com/team/U0ADA",
+            "text": "Ada Lovelace",
+            "style": {"bold": True},
+        }
 
     def test_refused_card_posts_its_words_as_text(self):
         with ExitStack() as stack:
@@ -536,7 +671,8 @@ class TestPostingCards:
         retry = post.call_args_list[1].kwargs
         assert "attachments" not in retry
         assert retry["msg_text"].startswith("please read\n")
-        assert "Ada Lovelace (via App)" in retry["msg_text"]
+        assert "Ada Lovelace" not in retry["msg_text"]
+        assert "Message" in retry["msg_text"]
         assert "All good." in retry["msg_text"]
 
     def test_edit_keeps_the_card_and_retries_as_text(self):
@@ -549,7 +685,9 @@ class TestPostingCards:
                 workspace=_workspace(),
                 target_post_meta=meta,
             ) == (True, None)
-        assert post.call_args.kwargs["attachments"] == [_card()]
+        posted = post.call_args.kwargs["blocks"]
+        container = next(block for block in posted if block.get("type") == "container")
+        assert container["rich_text_title"]["elements"][0]["elements"][0]["text"] == "Message"
         assert post.call_args.kwargs["update_ts"] == "10.000000"
 
         with ExitStack() as stack:
@@ -566,21 +704,63 @@ class TestPostingCards:
 
     def test_a_forward_with_files_puts_the_card_on_the_upload(self):
         envelope = _envelope(text="please read", file_refs=[{"path": "/tmp/report.pdf", "name": "report.pdf"}])
+
+        def fake_upload(**kwargs):
+            kwargs["after_upload"](["F0PDF1"])
+            if kwargs.get("after_share_ts"):
+                kwargs["after_share_ts"]("20.0")
+            return ({"ok": True}, "20.0")
+
         with ExitStack() as stack:
-            post = _write_patches(stack, [])
-            upload = stack.enter_context(
-                patch("helpers.slack_write.upload_files_to_slack", return_value=(None, "20.0"))
-            )
+            post = _write_patches(stack, [{"ts": "20.0"}])
+            upload = stack.enter_context(patch("helpers.slack_write.upload_files_to_slack", side_effect=fake_upload))
             ts, _posted_as, _error = slack_write_create(
                 envelope=envelope, sync_channel=_sync_channel(), workspace=_workspace()
             )
 
         assert ts == "20.0"
+        assert upload.call_count == 1
+        assert upload.call_args.kwargs.get("share", True) is True
+        posted_blocks = upload.call_args.kwargs["blocks"]
+        assert posted_blocks[0] == {"type": "section", "text": {"type": "mrkdwn", "text": "please read"}}
+        place = next(block for block in posted_blocks if block.get("type") == "rich_text")
+        container = next(block for block in posted_blocks if block.get("type") == "container")
+        assert place["elements"][0]["elements"][0]["text"] == "Message in #general (Workspace A)"
+        assert place["elements"][0]["elements"][0]["url"] == FORWARD_PERMALINK
+        assert container["rich_text_title"]["elements"][0]["elements"][0]["text"] == "Message"
+        assert "Ada Lovelace" not in container["rich_text_title"]["elements"][0]["elements"][0]["text"]
+        assert all(child.get("type") != "context" for child in container["child_blocks"])
         post.assert_not_called()
-        kwargs = upload.call_args.kwargs
-        assert kwargs["initial_comment"] is None
-        assert kwargs["blocks"][0] == {"type": "section", "text": {"type": "mrkdwn", "text": "please read"}}
-        assert kwargs["blocks"][1:] == _card()["blocks"]
+
+    def test_an_app_card_tags_the_person_it_names(self):
+        envelope = {
+            "kind": "message",
+            "action": "create",
+            "post_id": "P1",
+            "source_workspace_id": 1,
+            "source_user_id": None,
+            "text": "assigned to <@U0KAT>",
+            "people": [{"user_id": "U0KAT", "name": "Kat"}, {"user_id": "U0LINUS", "name": "Linus"}],
+            "attachments": [{"author_name": "App", "text": "assigned to <@U0LINUS>"}],
+        }
+        with ExitStack() as stack:
+            post = _write_patches(stack, [{"ts": "9.0"}])
+            stack.enter_context(
+                patch(
+                    "helpers.user_map.resolve_mention_for_workspace",
+                    side_effect=lambda **kwargs: f"<@{kwargs['source_user_id']}_T>",
+                )
+            )
+            slack_write_create(
+                envelope=envelope,
+                sync_channel=_sync_channel(),
+                workspace=_workspace(),
+                source_client=MagicMock(),
+            )
+
+        posted = post.call_args.kwargs
+        assert posted["msg_text"] == "assigned to <@U0KAT_T>"
+        assert posted["attachments"][0]["text"] == "assigned to <@U0LINUS_T>"
 
     def test_post_message_omits_blank_text_on_create_and_sends_it_on_update(self):
         card = _card()
@@ -607,8 +787,9 @@ class TestFederationRewrite:
         ):
             rewrite_envelope_channel_refs(envelope, MagicMock(), SimpleNamespace(id=1, name="Workspace A"))
 
-        channel_line = envelope["attachments"][0]["blocks"][1]["elements"][0]["text"]
-        assert channel_line == "Posted in `#general (Workspace A)`"
+        rewritten = str(envelope["attachments"][0]["blocks"])
+        assert "`#general (Workspace A)`" in rewritten
+        assert "<#C0GENERAL>" not in rewritten
         remote = build_remote_envelope(envelope, "C_REMOTE")
         assert remote["attachments"] == envelope["attachments"]
 
@@ -620,7 +801,7 @@ class TestFederationRewrite:
             }
         ]
         text, blocks = append_link_lines("hi", comment, [FORWARD_PERMALINK, FORWARD_PERMALINK])
-        label = f"<{FORWARD_PERMALINK}|message in #general (Workspace A)>"
+        label = f"<{FORWARD_PERMALINK}|Message in #general (Workspace A)>"
 
         rewritten = rewrite_content_blocks(
             blocks, lambda value: value.replace(FORWARD_PERMALINK, label), lambda uid: uid, lambda uid: uid
@@ -628,12 +809,12 @@ class TestFederationRewrite:
 
         assert text == f"hi\n<{FORWARD_PERMALINK}>"
         assert rewritten[-1]["elements"][0]["elements"] == [
-            {"type": "link", "url": FORWARD_PERMALINK, "text": "message in #general (Workspace A)"}
+            {"type": "link", "url": FORWARD_PERMALINK, "text": "Message in #general (Workspace A)"}
         ]
         assert append_link_lines(text, blocks, [FORWARD_PERMALINK]) == (text, blocks)
 
-    def test_a_reply_preview_keeps_the_authors_name_linked_and_says_from_a_thread(self):
-        """A reply's permalink has ``?thread_ts=…&cid=…``; the rewrite must not split the header link."""
+    def test_a_quoted_reply_keeps_its_whole_link_and_says_from_a_thread(self):
+        """A reply's permalink has ``?thread_ts=…&cid=…``, which stays in the link."""
         reply_url = (
             "https://workspace-a.slack.com/archives/C0GENERAL/p1733497250123456"
             "?thread_ts=1733497200.423469&cid=C0GENERAL"
@@ -653,22 +834,680 @@ class TestFederationRewrite:
         }
 
         card = build_attachments_for_sync([preview])[0]
-        header = card["blocks"][0]["elements"][-1]["text"]
+        blocks = build_share_container_blocks(card, "Ada", message_link_label="Message in #general (Workspace A)")
 
-        assert header.startswith(f"*<{reply_url}|Ada Lovelace>*")
-        assert resolve_channel_references(header, None, None) == header
-        assert card["blocks"][1]["elements"][0]["text"] == "From a thread in <#C0GENERAL>"
+        assert "Ada Lovelace" not in str(card)
+        assert "SyncBot" not in str(card)
+        assert _quote_place(blocks)["elements"][0]["elements"][0]["url"] == reply_url
+        assert _quote_container(blocks)["subtitle"]["text"] == "From a thread · Dec 6, 2024"
 
     def test_words_of_a_fallback_only_attachment_are_kept(self):
         assert text_from_attachments([{"fallback": "Deploy finished", "color": "good"}]) == "Deploy finished"
         assert text_from_attachments([{"fallback": "Deploy finished", "text": "Build 42 passed"}]) == "Build 42 passed"
 
     def test_rewrite_attachments_reaches_text_fields_and_blocks(self):
-        raw = [{"text": "hi <@U1>", "fields": [{"title": "Who", "value": "<@U1>"}], "blocks": [{"type": "divider"}]}]
+        raw = [
+            {
+                "text": "hi <@U1>",
+                "fallback": "hi <@U1>",
+                "fields": [{"title": "Who", "value": "<@U1>"}],
+                "blocks": [{"type": "divider"}],
+            }
+        ]
 
         out = rewrite_attachments(raw, lambda value: value.replace("<@U1>", "<@U2>"), lambda blocks: blocks + blocks)
 
         assert out[0]["text"] == "hi <@U2>"
+        assert out[0]["fallback"] == "hi <@U2>"
         assert out[0]["fields"][0]["value"] == "<@U2>"
         assert len(out[0]["blocks"]) == 2
         assert raw[0]["text"] == "hi <@U1>"
+
+
+class TestShareHeaderName:
+    def _person_share(self):
+        share = _share(author_name="Real Name", text="hello there", blocks=[])
+        share.pop("author_subname")
+        return share
+
+    def test_a_missing_author_id_is_read_once_on_the_origin(self):
+        from handlers.message import _fill_share_card_authors
+
+        client = MagicMock()
+        client.conversations_replies.return_value = {"messages": [{"user": "U0SRC", "ts": "1793823790.552479"}]}
+        share = self._person_share()
+        cards = build_attachments_for_sync([share])
+        _fill_share_card_authors([share], cards, client)
+        assert cards[0]["author_user_id"] == "U0SRC"
+        assert cards[0]["from_url"] == FORWARD_PERMALINK
+        client.conversations_replies.assert_called_once()
+
+    def test_an_author_link_keeps_the_user_id_without_reading_the_message(self):
+        from handlers.message import _fill_share_card_authors
+
+        share = self._person_share()
+        share["author_link"] = "https://workspace-a.slack.com/team/U0ADA"
+        client = MagicMock()
+        client.users_info.return_value = {"user": {"profile": {"display_name": "Ada", "real_name": "Ada Real"}}}
+        cards = build_attachments_for_sync([share])
+        _fill_share_card_authors([share], cards, client)
+        assert cards[0]["author_user_id"] == "U0ADA"
+        assert cards[0]["author_display_name"] == "Ada"
+        client.conversations_replies.assert_not_called()
+
+    def test_a_failed_linked_message_read_still_builds_the_card(self):
+        from handlers.message import _fill_share_card_authors
+
+        client = MagicMock()
+        client.conversations_replies.side_effect = SlackApiError("nope", {"ok": False, "error": "channel_not_found"})
+        share = self._person_share()
+        cards = build_attachments_for_sync([share])
+        _fill_share_card_authors([share], cards, client)
+        assert cards[0]["author_user_id"] == ""
+        assert cards[0]["blocks"]
+
+    def test_a_stored_source_name_is_the_title_when_nobody_is_mapped(self):
+        from helpers.message_blocks import share_card_display_name
+
+        card = {
+            "author_user_id": "U0ADA",
+            "author_display_name": "Ada",
+            "from_url": FORWARD_PERMALINK,
+            "quoted_date": "Nov 4, 2026",
+            "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "hello"}}],
+        }
+        name = share_card_display_name(card, lambda _uid: None)
+        blocks = build_share_container_blocks(card, name, message_link_label="Message in #general (Workspace A)")
+        title = _quote_title(blocks)
+        assert title["text"] == "Ada"
+        assert "url" not in title
+        assert _quote_place(blocks)["elements"][0]["elements"][0]["text"] == "Message in #general (Workspace A)"
+        assert _quote_container(blocks)["subtitle"]["text"] == "Nov 4, 2026"
+
+    def test_a_slack_name_is_not_kept_and_the_user_id_is_author_id(self):
+        card = build_attachments_for_sync([_share(author_subname="Real Name", author_id="U0SRC")])[0]
+        assert card["author_user_id"] == "U0SRC"
+        assert "Real Name" not in str(card)
+
+    def test_a_card_without_an_author_id_keeps_no_slack_name(self):
+        from helpers.message_blocks import share_card_display_name
+
+        share = self._person_share()
+        share["author_subname"] = "Real Name"
+        card = build_attachments_for_sync([share])[0]
+        assert card["author_user_id"] == ""
+        assert "Real Name" not in str(card)
+        name = share_card_display_name(card, lambda _uid: None)
+        title = _quote_title(build_share_container_blocks(card, name))
+        assert title["text"] == "Message"
+
+    def test_a_mapped_name_is_link_text_and_the_id_is_not_posted(self):
+        from helpers.message_blocks import share_card_display_name
+
+        share = self._person_share()
+        share["author_id"] = "U0SRC"
+        card = build_attachments_for_sync([share])[0]
+        assert card["author_user_id"] == "U0SRC"
+
+        name = share_card_display_name(card, lambda uid: "Ada Lovelace" if uid == "U0SRC" else None)
+        title = _quote_title(build_share_container_blocks(card, name, "https://workspace-b.slack.com/team/U0ADA"))
+        assert title == {
+            "type": "link",
+            "url": "https://workspace-b.slack.com/team/U0ADA",
+            "text": "Ada Lovelace",
+            "style": {"bold": True},
+        }
+        assert "<@" not in title["text"]
+
+    def test_an_unmapped_name_keeps_the_workspace_and_no_code_ticks(self):
+        from helpers.message_blocks import share_card_display_name
+
+        card = {
+            "author_user_id": "U0SRC",
+            "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "hello"}}],
+        }
+        name = share_card_display_name(card, lambda _uid: "Ada Lovelace (Workspace A)")
+        title = _quote_title(build_share_container_blocks(card, name))
+        assert title["text"] == "Ada Lovelace (Workspace A)"
+        assert "url" not in title
+        assert "`" not in title["text"]
+        assert "<@" not in title["text"]
+
+    def test_a_card_becomes_a_container_with_the_message_link_above_it(self):
+        blocks = build_share_container_blocks(
+            _card(), "Message", message_link_label="Message in #general (Workspace A)"
+        )
+        place = _quote_place(blocks)
+        container = _quote_container(blocks)
+
+        assert place["type"] == "rich_text"
+        assert place["elements"][0]["elements"][0]["url"] == FORWARD_PERMALINK
+        assert place["elements"][0]["elements"][0]["text"] == "Message in #general (Workspace A)"
+        assert container["type"] == "container"
+        assert container["width"] == "standard"
+        assert container["rich_text_title"]["elements"][0]["elements"][0]["text"] == "Message"
+        assert container["subtitle"]["text"] == "Nov 4, 2026"
+        assert container["icon"]["image_url"].startswith("https://")
+        assert [child["type"] for child in container["child_blocks"]] == ["section", "rich_text", "image"]
+        assert len(blocks) == 2
+
+    def test_a_slack_photo_stays_between_the_quotes_paragraphs(self):
+        share = _quote_with_inline_image()
+
+        card = build_attachments_for_sync([share])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["rich_text", "image", "rich_text"]
+        assert card["blocks"][1] == {"type": "image", "slack_file": {"id": "F0PHOTO123"}, "alt_text": "photo"}
+        assert get_share_files([share]) == [{"id": "F0PHOTO123"}]
+
+    def test_attached_photos_go_at_the_end_of_the_quote(self):
+        inline = _source_photo("F0PHOTO123", "photo.png", "image/png")
+        first = _source_photo("F0PHOTO001", "first.jpg")
+        share = {**_quote_with_inline_image(), "files": [first, inline]}
+
+        card = build_attachments_for_sync([share])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["rich_text", "image", "rich_text", "image"]
+        assert card["blocks"][3] == {"type": "image", "slack_file": {"id": "F0PHOTO001"}, "alt_text": "first.jpg"}
+        assert "left_out" not in card
+        assert get_share_files([share]) == [inline, first]
+
+    @pytest.mark.parametrize(
+        "file",
+        [
+            _PDF,
+            _source_photo("F0PHOTO003", "third.heic", "image/heic"),
+            {**_source_photo("F0DRIVE001", "drive.png", "image/png"), "is_external": True},
+        ],
+        ids=["pdf", "heic", "outside Slack"],
+    )
+    def test_a_file_no_block_can_show_is_left_out(self, file):
+        preview = _preview([file], "for sale")
+
+        card = build_attachments_for_sync([preview])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["section"]
+        assert card["left_out"] is True
+        assert get_share_files([preview]) == []
+        remote = build_remote_envelope(_envelope(attachments=[card]), "C_REMOTE")
+        assert remote["attachments"][0]["left_out"] is True
+
+    def test_attached_photos_are_cards_in_one_block(self):
+        photos = [_source_photo(f"F0PHOTO1{i:02d}", f"photo{i}.jpg") for i in range(3)]
+
+        blocks = build_attachments_for_sync([_preview(photos)])[0]["blocks"]
+
+        images = [{"type": "image", "slack_file": {"id": photo["id"]}, "alt_text": photo["name"]} for photo in photos]
+        assert [block["type"] for block in blocks] == ["layout"]
+        [row] = blocks[0]["rows"]
+        [item] = row["items"]
+        assert item["block"] == {
+            "type": "carousel",
+            "elements": [{"type": "card", "hero_image": image} for image in images],
+        }
+        assert blocks[0]["fallback"] == images
+
+    def test_photos_among_the_paragraphs_keep_their_places(self):
+        before, photo, after = _quote_with_inline_image()["blocks"]
+        other = {"type": "image", "slack_file": {"id": "F0PHOTO777"}, "alt_text": "other"}
+
+        card = build_attachments_for_sync([_share(blocks=[before, photo, other, after])])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["rich_text", "image", "image", "rich_text"]
+
+    def test_a_quote_of_a_copy_keeps_the_names_of_its_photos(self):
+        """A quote inside a quote is plain text."""
+        photos = [_source_photo("F0PHOTO001", "first.jpg"), _source_photo("F0PHOTO002", "second.jpg")]
+        inner = build_attachments_for_sync([_preview(photos, "for sale")])[0]
+
+        words = build_content_blocks_for_sync(build_share_container_blocks(inner, "Ada Lovelace"))
+
+        assert words[0]["text"]["text"].splitlines()[-3:] == ["for sale", "first.jpg", "second.jpg"]
+
+    def test_a_message_that_is_only_a_photo_quotes_the_photo(self):
+        card = build_attachments_for_sync([_preview([_source_photo("F0PHOTO001", "first.jpg")])])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["image"]
+
+    def test_words_slack_sends_only_as_text_go_above_the_photo(self):
+        share = _quote_with_inline_image()
+        share.update(text="for sale", blocks=[share["blocks"][1]])
+
+        card = build_attachments_for_sync([share])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["section", "image"]
+        assert card["blocks"][0]["text"]["text"] == "for sale"
+
+    def test_a_photo_above_the_words_stays_in_the_quote(self):
+        share = _quote_with_inline_image()
+        share["blocks"] = share["blocks"][1:]
+
+        card = build_attachments_for_sync([share])[0]
+
+        assert [block["type"] for block in card["blocks"]] == ["image", "rich_text"]
+
+    def test_a_public_picture_stays_between_the_quotes_paragraphs(self):
+        share = _quote_with_inline_image()
+        share["blocks"][1]["image_url"] = "https://media.giphy.com/cat.gif"
+
+        body = build_attachments_for_sync([share])[0]["blocks"]
+
+        assert [block["type"] for block in body] == ["rich_text", "image", "rich_text"]
+        assert get_share_files([share]) == []
+
+    @pytest.mark.parametrize(("lines", "shown"), [(10, 10), (11, 9)])
+    def test_a_quote_over_ten_blocks_ends_with_a_note(self, lines, shown):
+        card = {
+            "author_user_id": "",
+            "fallback": "long",
+            "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": f"line {i}"}} for i in range(lines)],
+        }
+        blocks = build_share_container_blocks(card, "Message")
+
+        assert len(blocks) == 1
+        children = blocks[0]["child_blocks"]
+        assert len(children) == 10
+        assert children[:shown] == card["blocks"][:shown]
+        assert children[shown:] == ([] if shown == 10 else [_QUOTE_NOTE])
+
+    def test_names_with_markup_and_two_spaces_stay_intact(self):
+        card = _card()
+        for name in ("Tom & Jerry", "Ada <3", "Ada  Lovelace"):
+            title = _quote_title(build_share_container_blocks(card, name))
+            assert title["text"] == name
+
+    def test_a_quoted_container_keeps_its_words(self):
+        quoted = {
+            "type": "container",
+            "rich_text_title": {
+                "type": "rich_text",
+                "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "Ada Lovelace"}]}],
+            },
+            "child_blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "inner quote"}}],
+        }
+        words = build_content_blocks_for_sync([quoted])
+        assert words == [{"type": "section", "text": {"type": "mrkdwn", "text": "Ada Lovelace\ninner quote"}}]
+
+
+def _quote_with_inline_image():
+    return _share(
+        blocks=[
+            {
+                "type": "rich_text",
+                "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "before"}]}],
+            },
+            {
+                "type": "image",
+                "image_url": "https://files.slack.com/files-pri/T0WORKSPACEA-F0PHOTO123/photo.png",
+                "alt_text": "photo",
+            },
+            {
+                "type": "rich_text",
+                "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "after"}]}],
+            },
+        ]
+    )
+
+
+_QUOTE_NOTE = {"type": "context", "elements": [{"type": "mrkdwn", "text": NOTE_QUOTE_LEFT_OUT}]}
+
+
+def _preview(files, words="", permalink=FORWARD_PERMALINK):
+    """Slack's preview of a pasted message link, which arrives with an edit."""
+    share = _share(text=words, blocks=[], files=files, from_url=permalink, original_url=permalink)
+    share.pop("is_share")
+    return share
+
+
+class _Refusal(dict):
+    status_code = 200
+    headers: dict = {}
+
+
+class _FakeSlack:
+    """A target Workspace with Slack's rules for photos in blocks. A container with no children is refused.
+
+    An upload is not processed at once: ``files.info`` shows a blank ``mimetype``
+    for *ready_after* seconds, and a block that names the file is refused until then.
+    """
+
+    def __init__(
+        self,
+        stack,
+        tmp_path,
+        *,
+        ready_after=2.4,
+        types=None,
+        refuse_images=False,
+        refuse_quotes=False,
+        upload_error=None,
+    ):
+        self.now = 0.0
+        self.ready_after = ready_after
+        self.types = types or {}
+        self.refuse_images = refuse_images
+        self.refuse_quotes = refuse_quotes
+        self.upload_error = upload_error
+        self.tmp_path = tmp_path
+        self.files: dict = {}
+        self.posts: list = []
+        self.shares: list = []
+        client = MagicMock()
+        client.files_getUploadURLExternal.side_effect = self._start_upload
+        client.files_completeUploadExternal.side_effect = self._complete_upload
+        client.files_info.side_effect = lambda file: {"file": {"id": file, "mimetype": self._mimetype(file)}}
+        client.chat_update.side_effect = self._post
+        client.chat_postMessage.side_effect = self._post
+        clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self._sleep, time=lambda: self.now)
+        stack.enter_context(patch("helpers.slack_write.get_bot_token", return_value="xoxb-bot"))
+        stack.enter_context(patch("helpers.slack_write.get_user_token", return_value=None))
+        stack.enter_context(patch("helpers.workspace.get_workspace_by_id", return_value=None))
+        stack.enter_context(
+            patch(
+                "helpers.slack_write.get_display_name_and_icon_for_synced_message",
+                return_value=("Ada Lovelace", "https://example.com/ada.png", False, None),
+            )
+        )
+        for target in ("helpers.slack_write.WebClient", "helpers.files.WebClient", "helpers.slack_api.WebClient"):
+            stack.enter_context(patch(target, return_value=client))
+        stack.enter_context(patch("helpers.files.requests.post", return_value=SimpleNamespace(status_code=200)))
+        stack.enter_context(patch("helpers.files._extract_file_message_ts", return_value="20.0"))
+        stack.enter_context(patch("helpers.files._time", clock))
+
+    def _sleep(self, seconds):
+        self.now += seconds
+
+    def _start_upload(self, *, filename, length):
+        if self.upload_error:
+            raise SlackApiError("refused", _Refusal(error=self.upload_error))
+        file_id = f"F0TARGET{len(self.files) + 1}"
+        self.files[file_id] = {"name": filename, "done": None}
+        return {"file_id": file_id, "upload_url": "https://files.slack.com/upload/v1/x"}
+
+    def _complete_upload(self, **kwargs):
+        self._check_photos(json.loads(kwargs.get("blocks") or "[]"))
+        for item in kwargs["files"]:
+            self.files[item["id"]]["done"] = self.now
+        if kwargs.get("channel_id"):
+            self.shares.append(kwargs)
+        return {"ok": True, "files": [{"id": item["id"], "mimetype": ""} for item in kwargs["files"]]}
+
+    def _mimetype(self, file_id):
+        file = self.files[file_id]
+        if self.now - file["done"] < self.ready_after:
+            return ""
+        return self.types.get(file["name"], "image/jpeg")
+
+    def _check_photos(self, node):
+        if isinstance(node, dict) and "child_blocks" in node and (self.refuse_quotes or not node["child_blocks"]):
+            raise SlackApiError("refused", _Refusal(error="invalid_blocks"))
+        if isinstance(node, dict) and node.get("type") == "carousel" and not 1 <= len(node["elements"]) <= 10:
+            raise SlackApiError("refused", _Refusal(error="invalid_blocks"))
+        for value in node.values() if isinstance(node, dict) else node:
+            if isinstance(value, dict | list):
+                self._check_photos(value)
+        if isinstance(node, dict) and "slack_file" in node:
+            file_id = node["slack_file"]["id"]
+            if self.refuse_images or file_id not in self.files or not self._mimetype(file_id):
+                raise SlackApiError("refused", _Refusal(error="invalid_blocks"))
+
+    def _post(self, **kwargs):
+        self._check_photos(kwargs["blocks"])
+        self.posts.append(kwargs)
+        return {"ok": True, "ts": "9.0"}
+
+    def refs(self, *files):
+        """The source files as the origin downloaded them."""
+        refs = []
+        for file in files:
+            path = self.tmp_path / file["name"]
+            path.write_bytes(b"photo")
+            refs.append(
+                {
+                    "path": str(path),
+                    "name": file["name"],
+                    "mimetype": file["mimetype"],
+                    "size": 5,
+                    "slack_file_id": file["id"],
+                }
+            )
+        return refs
+
+    def edit(self, attachments, files):
+        return slack_write_edit(
+            envelope=_envelope(
+                action="edit",
+                text="see",
+                attachments=build_attachments_for_sync(attachments),
+                file_refs=self.refs(*files),
+            ),
+            sync_channel=_sync_channel(),
+            workspace=_workspace(),
+            target_post_meta=SimpleNamespace(ts="10.000000", posted_as_user_id=None),
+        )
+
+    def create(self, attachments, files):
+        return slack_write_create(
+            envelope=_envelope(
+                text="see", attachments=build_attachments_for_sync(attachments), file_refs=self.refs(*files)
+            ),
+            sync_channel=_sync_channel(),
+            workspace=_workspace(),
+        )
+
+
+def _quote_layout(blocks):
+    """Quotes and photos in order. A quote is a list of its blocks, and a photo is its target file id.
+
+    Photos that scroll sideways are a list.
+    """
+
+    def shown(block):
+        if block["type"] == "layout":
+            cards = block["rows"][0]["items"][0]["block"]["elements"]
+            photos = [card["hero_image"]["slack_file"]["id"] for card in cards]
+            assert [photo["slack_file"]["id"] for photo in block["fallback"]] == photos
+            return photos
+        if block == _QUOTE_NOTE:
+            return "note"
+        return block["slack_file"]["id"] if "slack_file" in block else block["type"]
+
+    return [
+        [shown(child) for child in block["child_blocks"]] if block["type"] == "container" else shown(block)
+        for block in blocks
+        if block["type"] == "container" or "slack_file" in block or block == _QUOTE_NOTE
+    ]
+
+
+class TestQuotePhotos:
+    """A quote looks the same on a create and on an edit, and nothing of it is outside the container."""
+
+    inline = _source_photo("F0PHOTO123", "photo.png", "image/png")
+    first = _source_photo("F0PHOTO001", "first.jpg")
+    second = _source_photo("F0PHOTO002", "second.jpg")
+    clip = _source_photo("F0VIDEO001", "clip.mp4", "video/mp4")
+
+    @pytest.fixture(params=["create", "edit"])
+    def write(self, request, tmp_path):
+        """Copy *attachments* with the files the origin reads for them. Returns ``(slack, blocks, error)``."""
+
+        def run(attachments, **slack_options):
+            # ``files.info`` reads the one that only a block names.
+            files = [self.inline if set(item) == {"id"} else item for item in get_share_files(attachments)]
+            with ExitStack() as stack:
+                slack = _FakeSlack(stack, tmp_path, **slack_options)
+                *_, error = getattr(slack, request.param)(attachments, files)
+            assert slack.shares == []
+            assert len(slack.posts) == 1
+            return slack, slack.posts[0]["blocks"], error
+
+        return run
+
+    def test_a_forward_and_a_pasted_link_show_the_same_quote(self, write):
+        forward = {**_quote_with_inline_image(), "files": [_PDF, self.first, self.clip]}
+        link = {**forward, "original_url": FORWARD_PERMALINK}
+        link.pop("is_share")
+
+        results = [write([attachment]) for attachment in (forward, link)]
+
+        assert results[0][1:] == results[1][1:]
+        slack, blocks, error = results[0]
+        assert error is None
+        assert _quote_layout(blocks) == [["rich_text", "F0TARGET1", "rich_text", "F0TARGET2", "note"]]
+        assert [file["name"] for file in slack.files.values()] == ["photo.png", "first.jpg"]
+
+    def test_attached_photos_scroll_sideways_in_one_block(self, write):
+        photos = [_source_photo(f"F0PHOTO1{i:02d}", f"photo{i}.jpg") for i in range(4)]
+        _slack, blocks, error = write([_preview(photos, "for sale")])
+
+        assert error is None
+        assert _quote_layout(blocks) == [["section", [f"F0TARGET{i}" for i in range(1, 5)]]]
+
+    @pytest.mark.parametrize(("count", "note"), [(10, []), (11, ["note"])])
+    def test_photos_past_ten_are_not_uploaded(self, write, count, note):
+        photos = [_source_photo(f"F0PHOTO1{i:02d}", f"photo{i}.jpg") for i in range(count)]
+        slack, blocks, error = write([_preview(photos, "for sale")])
+
+        assert error is None
+        assert _quote_layout(blocks) == [["section", [f"F0TARGET{i}" for i in range(1, 11)], *note]]
+        assert [file["name"] for file in slack.files.values()] == [f"photo{i}.jpg" for i in range(10)]
+
+    def test_photos_after_ten_blocks_of_words_are_not_uploaded(self, write):
+        words = [{"type": "section", "text": {"type": "mrkdwn", "text": f"line {i}"}} for i in range(10)]
+        slack, blocks, error = write([{**_preview([self.first, self.second], "long"), "blocks": words}])
+
+        assert error is None
+        assert _quote_layout(blocks) == [["section"] * 9 + ["note"]]
+        assert slack.files == {}
+
+    def test_a_message_that_is_only_a_pdf_shows_the_note_without_a_wait(self, write):
+        slack, blocks, error = write([_preview([_PDF])])
+
+        assert error is None
+        assert _quote_layout(blocks) == [["note"]]
+        assert slack.now == 0
+
+    def test_each_of_two_links_shows_its_own_photos(self, write):
+        other = "https://workspace-a.slack.com/archives/C0GENERAL/p1793823790552999"
+        _slack, blocks, error = write([_preview([self.first], "one"), _preview([self.second, _PDF], "two", other)])
+
+        assert error is None
+        assert _quote_layout(blocks) == [["section", "F0TARGET1"], ["section", "F0TARGET2", "note"]]
+
+    @pytest.mark.parametrize("words", ["for sale", ""], ids=["with words", "only a photo"])
+    @pytest.mark.parametrize(
+        ("slack_options", "expected"),
+        [
+            ({"ready_after": 10_000}, "file_not_ready"),
+            ({"types": {"first.jpg": "image/heic"}}, "file_type_not_shown"),
+            ({"upload_error": "storage_limit_reached"}, "storage_limit_reached"),
+            ({"refuse_images": True}, "invalid_blocks"),
+        ],
+    )
+    def test_a_photo_that_cannot_be_shown_leaves_the_note_and_is_reported(self, write, slack_options, expected, words):
+        slack, blocks, error = write([_preview([self.first], words)], **slack_options)
+
+        assert error == expected
+        assert _quote_layout(blocks) == [["section", "note"] if words else ["note"]]
+        # A connected instance must answer before the sender's 30 seconds are up.
+        assert slack.now < 20
+
+    @pytest.mark.parametrize(
+        ("names", "expected"),
+        [
+            (["first.jpg", "second.jpg"], "F0TARGET2"),
+            (["first.jpg", "second.jpg", "third.jpg"], ["F0TARGET2", "F0TARGET3"]),
+        ],
+    )
+    def test_one_photo_slack_cannot_show_does_not_take_the_others_with_it(self, write, names, expected):
+        photos = [_source_photo(f"F0PHOTO00{i}", name) for i, name in enumerate(names)]
+        _slack, blocks, error = write([_preview(photos, "for sale")], types={"first.jpg": "image/heic"})
+
+        assert error == "file_type_not_shown"
+        assert _quote_layout(blocks) == [["section", expected, "note"]]
+
+    def test_a_quote_missing_two_things_has_one_note(self, write):
+        _slack, blocks, error = write([_preview([self.first, _PDF], "for sale")], upload_error="storage_limit_reached")
+
+        assert error == "storage_limit_reached"
+        assert _quote_layout(blocks) == [["section", "note"]]
+
+    def test_a_removed_preview_takes_its_quote(self, tmp_path):
+        with ExitStack() as stack:
+            slack = _FakeSlack(stack, tmp_path)
+            assert slack.edit([], []) == (True, None)
+
+        assert _quote_layout(slack.posts[0]["blocks"]) == []
+        assert slack.posts[0]["attachments"] == []
+
+
+class TestOwnFilesBesideAQuote:
+    """The author's own files are attached to the copy, apart from the quote's photos."""
+
+    own = _source_photo("F0MINE0001", "mine.jpg")
+    quoted = _source_photo("F0PHOTO001", "first.jpg")
+
+    def _create(self, tmp_path, **slack_options):
+        with ExitStack() as stack:
+            slack = _FakeSlack(stack, tmp_path, **slack_options)
+            ts, _posted_as, error = slack.create([_preview([self.quoted], "for sale")], [self.own, self.quoted])
+        assert ts == "20.0"
+        assert slack.posts == []
+        assert len(slack.shares) == 1
+        assert [item["title"] for item in slack.shares[0]["files"]] == ["mine.jpg"]
+        return slack, json.loads(slack.shares[0].get("blocks") or "[]"), error
+
+    def test_only_the_authors_own_file_is_attached(self, tmp_path):
+        slack, blocks, error = self._create(tmp_path)
+
+        assert error is None
+        assert _quote_layout(blocks) == [["section", "F0TARGET1"]]
+        assert slack.files["F0TARGET1"]["name"] == "first.jpg"
+
+    def test_a_refused_photo_leaves_the_quote_and_the_own_file(self, tmp_path):
+        _slack, blocks, error = self._create(tmp_path, refuse_images=True)
+
+        assert error == "invalid_blocks"
+        assert _quote_layout(blocks) == [["section", "note"]]
+
+    def test_a_refused_quote_becomes_text_and_keeps_the_own_file(self, tmp_path):
+        slack, blocks, error = self._create(tmp_path, refuse_quotes=True)
+
+        assert (blocks, error) == ([], "invalid_blocks")
+        assert "for sale" in slack.shares[0]["initial_comment"]
+
+
+class TestQuoteFiles:
+    def test_the_peer_keeps_the_source_file_id(self):
+        envelope = _envelope(
+            file_refs=[
+                {
+                    "path": "/tmp/photo.png",
+                    "name": "photo.png",
+                    "sha256": "abc",
+                    "size": 12,
+                    "slack_file_id": "F0PHOTO123",
+                }
+            ]
+        )
+        remote = build_remote_envelope(envelope, "C_REMOTE")
+        assert remote["file_refs"][0]["slack_file_id"] == "F0PHOTO123"
+        assert "path" not in remote["file_refs"][0]
+
+    def test_an_unreadable_author_file_still_notifies_when_the_quote_photo_downloads(self):
+        body = forwarded_app_post_body(text="please read")
+        body["event"]["files"] = [
+            {"id": "F0AUTHOR", "mode": "hosted", "url_private": "https://files.slack.com/F0AUTHOR", "name": "mine.pdf"}
+        ]
+        body["event"]["attachments"][0]["files"] = [_source_photo("F0PHOTO001", "quote.png", "image/png")]
+        quote_file = {"path": "/tmp/quote.png", "name": "quote.png", "slack_file_id": "F0PHOTO001"}
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack)
+            stack.enter_context(patch("handlers.message._build_file_context", return_value=([], [])))
+            stack.enter_context(patch("handlers.message._download_forward_files", return_value=[quote_file]))
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+
+        mocks["new_post"].assert_called_once()
+        ctx = mocks["new_post"].call_args.args[3]
+        assert ctx["files_failed"] is True
+        assert mocks["new_post"].call_args.args[5] == [quote_file]

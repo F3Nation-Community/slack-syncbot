@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from urllib.parse import urlparse
 
+from helpers.core import format_synced_from_line
+from helpers.files import is_outside_file
 from logger import log_debug, log_warning
 
 _CONTENT_BLOCK_TYPES = frozenset(
@@ -71,8 +73,16 @@ _INTERACTIVE_ACCESSORY = frozenset(
     }
 )
 _BODY_BLOCK_TYPES = frozenset({"section", "header", "rich_text", "context", "markdown"})
+_CONTAINER_CHILD_TYPES = frozenset(
+    {"section", "header", "context", "divider", "image", "layout", "rich_text", "table", "video"}
+)
+_CONTAINER_MAX_CHILDREN = 10
+_CAROUSEL_MAX_CARDS = 10
+NOTE_QUOTE_LEFT_OUT = "Some of this message is not shown. Open the original to see it all."
 _SLACK_HOSTED_MEDIA_HOSTS = frozenset({"files.slack.com", "slack-files.com"})
 _SLACK_FILE_ID = re.compile(r"^F[0-9A-Z]{8,}$")
+# Slack refuses any other file in an image block, and one refusal loses the whole message.
+_BLOCK_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/jpg", "image/gif"})
 
 
 def is_slack_hosted_media_url(url: object) -> bool:
@@ -83,6 +93,11 @@ def is_slack_hosted_media_url(url: object) -> bool:
     if host in _SLACK_HOSTED_MEDIA_HOSTS:
         return True
     return any(host.endswith(f".{root}") for root in _SLACK_HOSTED_MEDIA_HOSTS)
+
+
+def is_block_image_type(mimetype: object) -> bool:
+    """True for a file type an image block can show: PNG, JPEG, or GIF."""
+    return isinstance(mimetype, str) and mimetype.lower() in _BLOCK_IMAGE_TYPES
 
 
 def event_has_slack_hosted_media_blocks(event: dict | None) -> bool:
@@ -123,6 +138,10 @@ def build_content_blocks_for_sync(blocks: list[dict] | None) -> list[dict]:
             continue
         btype = raw.get("type")
         if btype in _SKIP_BLOCK_TYPES or btype not in _CONTENT_BLOCK_TYPES:
+            if btype == "container":
+                words = text_from_blocks([raw]).strip()
+                if words:
+                    out.append({"type": "section", "text": {"type": "mrkdwn", "text": words}})
             continue
         if btype == "image":
             if raw.get("image_url") and not is_slack_hosted_media_url(raw.get("image_url")):
@@ -338,6 +357,17 @@ def _block_to_text(block: dict) -> str:
         return block.get("alt_text") or block.get("title", {}).get("text") or ""
     if btype == "video":
         return block.get("title", {}).get("text") or block.get("alt_text") or ""
+    if btype == "layout":
+        return text_from_blocks(block.get("fallback"))
+    if btype == "container":
+        parts = [_rich_text_elements_to_str((block.get("rich_text_title") or {}).get("elements") or [])]
+        subtitle = block.get("subtitle")
+        if isinstance(subtitle, dict):
+            parts.append(_text_obj_to_str(subtitle))
+        elif isinstance(subtitle, str):
+            parts.append(subtitle)
+        parts.append(text_from_blocks(block.get("child_blocks") if isinstance(block.get("child_blocks"), list) else []))
+        return "\n".join(part for part in parts if part)
     return ""
 
 
@@ -542,9 +572,9 @@ def _rewrite_node(
 
 
 _SHARE_FLAGS = ("is_share", "is_msg_unfurl", "is_reply_unfurl", "is_thread_root_unfurl")
-_ATTACHMENT_TEXT_KEYS = ("pretext", "author_name", "title", "text", "footer")
+_ATTACHMENT_TEXT_KEYS = ("pretext", "author_name", "title", "text", "footer", "fallback", "message_link")
 _BROADCAST = re.compile(r"<!((?:here|channel|everyone))(?:\|[^>]*)?>", re.IGNORECASE)
-_PUBLIC_CHANNEL_ID = re.compile(r"^C[A-Z0-9]+$")
+_SLACK_USER_ID = re.compile(r"^[UW][A-Z0-9_]+$")
 _MESSAGE_LINK_KEY = re.compile(r"/archives/([CDG][A-Z0-9]+)/p(\d+)")
 _MRKDWN_URL = re.compile(r"<(https://[^|>\s]+)(?:\|([^>]*))?>")
 
@@ -608,10 +638,6 @@ def _parse_attachment_ts(value: object) -> int | None:
     return seconds if seconds > 0 else None
 
 
-def _escape_mrkdwn(value: str) -> str:
-    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 def _neutralize_broadcasts(value: str) -> str:
     return _BROADCAST.sub(lambda match: f"@{match.group(1).lower()}", value)
 
@@ -632,6 +658,92 @@ def _neutralize_block_broadcasts(node: object) -> object:
         else:
             out[key] = _neutralize_block_broadcasts(val)
     return out
+
+
+def _raw_share_blocks(attachment: dict) -> list[dict]:
+    raw = attachment.get("blocks")
+    blocks: list[dict] = [block for block in raw if isinstance(block, dict)] if isinstance(raw, list) else []
+    if not blocks:
+        for item in attachment.get("message_blocks") or []:
+            message = item.get("message") if isinstance(item, dict) else None
+            nested = message.get("blocks") if isinstance(message, dict) else None
+            if isinstance(nested, list):
+                blocks.extend(block for block in nested if isinstance(block, dict))
+    return blocks
+
+
+def add_quote_note(blocks: list[dict]) -> list[dict]:
+    """A quote's *blocks*, cut to fit a container, ending with a line that some of it is not shown."""
+    note = {"type": "context", "elements": [{"type": "mrkdwn", "text": NOTE_QUOTE_LEFT_OUT}]}
+    return blocks if blocks[-1:] == [note] else [*blocks[: _CONTAINER_MAX_CHILDREN - 1], note]
+
+
+def _fit_quote_blocks(blocks: list[dict], left_out: bool) -> list[dict]:
+    """The blocks a container shows. *left_out* is True when the quote had a file that is not in them."""
+    return add_quote_note(blocks) if left_out or len(blocks) > _CONTAINER_MAX_CHILDREN else blocks
+
+
+def build_photo_blocks(photos: list[dict]) -> list[dict]:
+    """Image blocks as cards that scroll sideways, in one block. One photo stays as it is.
+
+    A container cannot hold a ``carousel``, so a ``layout`` holds it. An app that cannot
+    show a layout shows its ``fallback``, which is the image blocks.
+    """
+    if len(photos) < 2:
+        return photos
+    carousel = {"type": "carousel", "elements": [{"type": "card", "hero_image": photo} for photo in photos]}
+    rows = [{"items": [{"block": carousel, "width": "wide"}]}]
+    return [{"type": "layout", "label": "Photos", "rows": rows, "fallback": photos}]
+
+
+def get_quote_photos(block: dict) -> list[dict]:
+    """The Slack photos that one block of a quote shows."""
+    shown = block.get("fallback") or [] if block.get("type") == "layout" else [block]
+    return [item for item in shown if (item.get("slack_file") or {}).get("id")]
+
+
+def _build_quote_blocks(attachment: dict) -> tuple[list[dict], bool]:
+    """The quoted message's blocks then its attached photos, and whether a file was left out.
+
+    An image among the blocks keeps its place, and attached photos scroll sideways after them.
+    A Slack file is named by its source id until the target upload. A file that no block
+    can show, such as a PDF, is left out.
+    """
+    blocks: list[dict] = []
+    for raw in _raw_share_blocks(attachment):
+        file_ids = collect_slack_file_ids_from_blocks([raw])
+        if file_ids:
+            image = {key: value for key, value in raw.items() if key != "image_url"}
+            blocks.append(_build_image_block_input({**image, "slack_file": {"id": file_ids[0]}}))
+        else:
+            blocks.extend(build_content_blocks_for_sync([raw]))
+    words = attachment.get("text") if isinstance(attachment.get("text"), str) else ""
+    if words.strip() and not blocks_include_body(blocks):
+        blocks.insert(0, {"type": "section", "text": {"type": "mrkdwn", "text": words.strip()}})
+    seen = set(collect_slack_file_ids_from_blocks(blocks))
+    photos: list[dict] = []
+    left_out = False
+    for item in attachment.get("files") or []:
+        file_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if file_id in seen:
+            continue
+        can_show = is_block_image_type(item.get("mimetype")) and not is_outside_file(item)
+        if not _SLACK_FILE_ID.match(file_id) or not can_show or len(photos) == _CAROUSEL_MAX_CARDS:
+            left_out = True
+            continue
+        seen.add(file_id)
+        photo = {"type": "image", "slack_file": {"id": file_id}, "alt_text": item.get("name")}
+        photos.append(_build_image_block_input(photo))
+    return [*blocks, *build_photo_blocks(photos)], left_out
+
+
+def _share_date_text(attachment: dict) -> str | None:
+    """``Dec 21, 2026`` for the quoted message, or None when the share has no ts."""
+    seconds = _parse_attachment_ts(attachment.get("ts"))
+    if not seconds:
+        return None
+    when = datetime.fromtimestamp(seconds, UTC)
+    return f"{when:%b} {when.day}, {when.year}"
 
 
 def _plain_text_from_rich_elements(elements: list) -> str:
@@ -698,79 +810,47 @@ def _split_rich_text_for_post(block: dict) -> list[dict]:
     return out
 
 
-def _build_share_body_blocks(attachment: dict) -> list[dict]:
-    """The forwarded message's Block Kit: ``blocks`` on the share, else ``message_blocks``."""
-    raw = attachment.get("blocks")
-    blocks: list[dict] = [block for block in raw if isinstance(block, dict)] if isinstance(raw, list) else []
-    if not blocks:
-        for item in attachment.get("message_blocks") or []:
-            message = item.get("message") if isinstance(item, dict) else None
-            nested = message.get("blocks") if isinstance(message, dict) else None
-            if isinstance(nested, list):
-                blocks.extend(block for block in nested if isinstance(block, dict))
-    return build_content_blocks_for_sync(blocks)
+def _share_author_id_from_attachment(raw: dict) -> str:
+    """Quoted person's id from Slack's ``author_id`` or a ``/team/U…`` link."""
+    author_id = raw.get("author_id")
+    if isinstance(author_id, str) and _SLACK_USER_ID.match(author_id):
+        return author_id
+    link = raw.get("author_link")
+    found = re.search(r"/team/([UW][A-Z0-9_]+)", link) if isinstance(link, str) else None
+    return found.group(1) if found else ""
 
 
-def _build_share_header_blocks(attachment: dict) -> list[dict]:
-    """Who posted it, when, and where, as the client draws above a forward."""
-    name = next(
-        (
-            value.strip()
-            for value in (attachment.get("author_subname"), attachment.get("author_name"))
-            if isinstance(value, str) and value.strip()
-        ),
-        "",
-    )
-    link = get_safe_https_url(attachment.get("from_url"))
-    bits: list[str] = []
-    if name:
-        shown = _escape_mrkdwn(_neutralize_broadcasts(name))
-        bits.append(f"*<{link}|{shown}>*" if link else f"*{shown}*")
-    seconds = _parse_attachment_ts(attachment.get("ts"))
-    if seconds:
-        when = datetime.fromtimestamp(seconds, UTC)
-        bits.append(f"<!date^{seconds}^{{date_short_pretty}}|{when:%b} {when.day}, {when.year}>")
-    blocks: list[dict] = []
-    if bits:
-        elements: list[dict] = []
-        icon = _get_public_image_url(attachment.get("author_icon"))
-        if icon:
-            elements.append({"type": "image", "image_url": icon, "alt_text": name or "author"})
-        elements.append({"type": "mrkdwn", "text": "  ".join(bits)})
-        blocks.append({"type": "context", "elements": elements})
-    channel_id = attachment.get("channel_id")
-    if isinstance(channel_id, str) and _PUBLIC_CHANNEL_ID.match(channel_id):
-        # The client's words: a reply (``is_reply_unfurl``) is "From a thread in", anything else "Posted in".
-        where = "From a thread in" if attachment.get("is_reply_unfurl") else "Posted in"
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": f"{where} <#{channel_id}>"}]})
-    return blocks
+def _build_share_card(attachment: dict) -> dict:
+    """A forward or message preview as facts plus the quoted blocks.
 
-
-def _build_share_card(attachment: dict) -> dict | None:
-    """A forward or message preview as ``color``, ``fallback``, and ``blocks``.
-
-    The client's rounded forward card cannot be posted. The rebuilt card has the
-    same header, body, and Channel line. Legacy display fields are left out, so
-    Slack has nothing to draw beside the blocks.
+    The author id, icon, date, and source URL stay beside ``blocks``, and each
+    target builds the container from them. The origin adds the author's display
+    name, and a missing id. ``message_link`` is the source URL as mrkdwn, so the
+    same rewrite as the message body labels it, on the origin for a connected instance.
     """
-    body = _build_share_body_blocks(attachment)
-    words = attachment.get("text") if isinstance(attachment.get("text"), str) else ""
-    if words.strip() and not blocks_include_body(body):
-        body = [{"type": "section", "text": {"type": "mrkdwn", "text": words.strip()}}, *body]
-    blocks = _neutralize_block_broadcasts(_build_share_header_blocks(attachment) + body)
+    body, left_out = _build_quote_blocks(attachment)
+    blocks = _neutralize_block_broadcasts(body)
     clamp_section_text_in_blocks(blocks)
     blocks = trim_target_blocks(blocks)
-    if not blocks:
-        return None
-    card: dict = {"blocks": blocks}
-    color = attachment.get("color")
-    if isinstance(color, str) and color:
-        card["color"] = color
-    fallback = attachment.get("fallback")
-    if not (isinstance(fallback, str) and fallback.strip()):
-        fallback = text_from_blocks(body)
-    if fallback.strip():
+    card: dict = {"blocks": blocks, "author_user_id": _share_author_id_from_attachment(attachment)}
+    fallback = text_from_blocks(body)
+    if isinstance(fallback, str) and fallback.strip():
         card["fallback"] = _neutralize_broadcasts(fallback.strip())
+    icon = _get_public_image_url(attachment.get("author_icon"))
+    if icon:
+        card["author_icon"] = icon
+    url = attachment.get("from_url") or attachment.get("original_url")
+    if isinstance(url, str) and url:
+        card["from_url"] = url
+    if get_safe_https_url(url):
+        card["message_link"] = f"<{url.strip()}>"
+    date = _share_date_text(attachment)
+    if date:
+        card["quoted_date"] = date
+    if attachment.get("is_reply_unfurl"):
+        card["is_reply_unfurl"] = True
+    if left_out:
+        card["left_out"] = True
     return card
 
 
@@ -840,6 +920,11 @@ def _build_legacy_attachment(raw: dict) -> dict | None:
     return cleaned or None
 
 
+def is_share_card(attachment: dict | None) -> bool:
+    """True for a quote card built by ``_build_share_card``."""
+    return isinstance(attachment, dict) and "author_user_id" in attachment
+
+
 def build_attachments_for_sync(attachments: list[dict] | None) -> list[dict]:
     """Attachments a copy can post. Image-only attachments stay on the images path.
 
@@ -853,6 +938,122 @@ def build_attachments_for_sync(attachments: list[dict] | None) -> list[dict]:
         built = _build_share_card(raw) if is_share_attachment(raw) else _build_legacy_attachment(raw)
         if built:
             out.append(built)
+    return out
+
+
+def _container_child(block: dict) -> dict | None:
+    """One quote block as a container child. A markdown block becomes a section."""
+    btype = block.get("type")
+    if btype in _CONTAINER_CHILD_TYPES:
+        return block
+    if btype == "markdown":
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+    words = _block_to_text(block).strip()
+    if words:
+        return {"type": "section", "text": {"type": "mrkdwn", "text": words}}
+    return None
+
+
+def share_card_display_name(
+    attachment: dict,
+    name_for_author,
+    *,
+    workspace_name: str | None = None,
+) -> str:
+    """Mapped display name for a quote title, else the stored source name, else ``Message``."""
+    user_id = attachment.get("author_user_id")
+    stored_name = attachment.get("author_display_name")
+    name = None
+    if isinstance(user_id, str) and user_id:
+        try:
+            name = name_for_author(user_id)
+        except Exception:
+            name = None
+    if isinstance(name, str) and name.strip() and "<@" not in name:
+        return name.strip()
+    if isinstance(stored_name, str) and stored_name.strip() and "<@" not in stored_name:
+        stored = stored_name.strip()
+        if workspace_name and stored.endswith(f" ({workspace_name})"):
+            return stored
+        if workspace_name and re.search(r" \([^)]+\)$", stored):
+            return stored
+        return format_synced_from_line(stored, workspace_name)
+    return "Message"
+
+
+def _message_link_block(url: str, label: str) -> dict:
+    return {
+        "type": "rich_text",
+        "elements": [{"type": "rich_text_section", "elements": [{"type": "link", "url": url, "text": label}]}],
+    }
+
+
+def body_has_message_link(text: str | None, blocks: list | None, url: str | None) -> bool:
+    """True when the message body already links to this source message."""
+    key = get_message_link_key(url)
+    if not key:
+        return False
+    return any(found == key for found, _own_words in _find_message_link_labels(text, blocks))
+
+
+def build_share_container_blocks(
+    attachment: dict,
+    name: str | None = None,
+    author_url: str | None = None,
+    message_link_label: str | None = None,
+) -> list[dict]:
+    """A quote card as a container, built from the card's facts and *name*.
+
+    *message_link_label* puts ``Message in #channel (Workspace)`` above the
+    container. The author name links to *author_url* when that is the mapped
+    person in the target workspace. The subtitle is the quoted message's date.
+    A container holds 10 children. When the quote has more, or a file that no block can
+    show, the last one says so.
+    """
+    blocks = [block for block in (attachment.get("blocks") or []) if isinstance(block, dict)]
+    body: list[dict] = []
+    for block in blocks:
+        child = _container_child(block)
+        if child:
+            body.append(child)
+    children = _fit_quote_blocks(body, bool(attachment.get("left_out")))
+    if not children:
+        fallback = attachment.get("fallback")
+        words = fallback.strip() if isinstance(fallback, str) and fallback.strip() else " "
+        children = [{"type": "section", "text": {"type": "mrkdwn", "text": words}}]
+    clamp_section_text_in_blocks(children)
+    title = name.strip() if isinstance(name, str) and name.strip() and "<@" not in name else "Message"
+    author_link = get_safe_https_url(author_url)
+    if author_link:
+        title_elements = [{"type": "link", "url": author_link, "text": title, "style": {"bold": True}}]
+    else:
+        title_elements = [{"type": "text", "text": title, "style": {"bold": True}}]
+    container: dict = {
+        "type": "container",
+        "width": "standard",
+        "rich_text_title": {
+            "type": "rich_text",
+            "elements": [{"type": "rich_text_section", "elements": title_elements}],
+        },
+        "child_blocks": children,
+    }
+    date = attachment.get("quoted_date")
+    if isinstance(date, str) and date.strip():
+        subtitle = date.strip()
+        if attachment.get("is_reply_unfurl"):
+            subtitle = f"From a thread · {subtitle}"
+        container["subtitle"] = {"type": "plain_text", "text": subtitle[:150]}
+    icon = attachment.get("author_icon")
+    if isinstance(icon, str) and icon:
+        container["icon"] = {"type": "image", "image_url": icon, "alt_text": "author"}
+    out: list[dict] = []
+    from_url = get_safe_https_url(attachment.get("from_url"))
+    label = message_link_label.strip() if isinstance(message_link_label, str) else ""
+    if from_url and label:
+        out.append(_message_link_block(from_url, label))
+    out.append(container)
     return out
 
 
@@ -913,7 +1114,7 @@ def append_link_lines(
 
     When *blocks* carry the body, the links also go in a ``rich_text`` block,
     because Slack shows the blocks and not the text. The target rewrite labels
-    a message permalink ``message in #channel (Workspace)``.
+    a message permalink ``Message in #channel (Workspace)``.
     """
     source = text or ""
     links = [url for url in dict.fromkeys(urls or []) if url and url not in source]
@@ -951,18 +1152,6 @@ def add_copy_note(text: str | None, blocks: list | None) -> tuple[str | None, li
         note = {"type": "context", "elements": [{"type": "mrkdwn", "text": NOTE_COPY_DIFFERS}]}
         new_blocks = [*new_blocks[: _SLACK_MAX_BLOCKS - 1], note]
     return new_text, new_blocks
-
-
-def get_share_permalinks(attachments: list[dict] | None) -> list[str]:
-    """Source permalinks of forwards. A preview's link is already in the message."""
-    urls: list[str] = []
-    for attachment in attachments or []:
-        if not isinstance(attachment, dict) or not attachment.get("is_share"):
-            continue
-        url = get_safe_https_url(attachment.get("from_url"))
-        if url and url not in urls:
-            urls.append(url)
-    return urls
 
 
 def get_message_link_key(url: object) -> tuple[str, str] | None:
@@ -1023,22 +1212,20 @@ def drop_previews_of_labeled_links(
 
 
 def get_share_files(attachments: list[dict] | None) -> list[dict]:
-    """Files Slack attached to a forward. The peer never downloads these itself."""
-    files: list[dict] = []
-    seen: set[str] = set()
+    """The photos that the quotes of a forward or a message preview show. No other file is copied.
+
+    A photo that only an image block names is listed by its id.
+    """
+    files: dict[str, dict] = {}
     for attachment in attachments or []:
-        if not isinstance(attachment, dict) or not attachment.get("is_share"):
+        if not isinstance(attachment, dict) or not is_share_attachment(attachment):
             continue
-        for item in attachment.get("files") or []:
-            if not isinstance(item, dict):
-                continue
-            file_id = str(item.get("id") or "")
-            if file_id and file_id in seen:
-                continue
-            if file_id:
-                seen.add(file_id)
-            files.append(item)
-    return files
+        listed = {item.get("id"): item for item in attachment.get("files") or [] if isinstance(item, dict)}
+        for block in _fit_quote_blocks(*_build_quote_blocks(attachment)):
+            for photo in get_quote_photos(block):
+                file_id = photo["slack_file"]["id"]
+                files.setdefault(file_id, listed.get(file_id) or {"id": file_id})
+    return list(files.values())
 
 
 def rewrite_attachments(

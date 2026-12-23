@@ -1,5 +1,6 @@
 """Message sync handlers — new posts, replies, edits, deletes, and files."""
 
+import re
 import uuid
 from logging import Logger
 
@@ -28,8 +29,9 @@ def _build_envelope_people(
     user_name: str | None,
     user_profile_url: str | None,
     workspace: schemas.Workspace | None,
+    client: WebClient | None = None,
 ) -> list[dict]:
-    """Author plus mentioned users for the source-canonical envelope."""
+    """Author, mentioned users, and quoted authors for the source-canonical envelope."""
     people = [
         helpers.build_people_entry(
             person["user_id"],
@@ -59,6 +61,40 @@ def _build_envelope_people(
             0,
             helpers.build_people_entry(user_id, name=user_name, email=email, avatar_url=user_profile_url),
         )
+    seen = {person.get("user_id") for person in people}
+    for attachment in ctx.get("attachments") or []:
+        author_id = attachment.get("author_user_id") if isinstance(attachment, dict) else None
+        if not isinstance(author_id, str) or not author_id:
+            continue
+        author_name, author_icon = helpers.get_user_info(client, author_id) if client is not None else (None, None)
+        if not (isinstance(author_name, str) and author_name.strip()):
+            stored_name = attachment.get("author_display_name")
+            author_name = stored_name.strip() if isinstance(stored_name, str) and stored_name.strip() else None
+        if author_id in seen:
+            if author_name:
+                for person in people:
+                    if person.get("user_id") == author_id and not (person.get("name") or "").strip():
+                        person["name"] = author_name
+            continue
+        author_email = None
+        if workspace is not None:
+            author_rows = DbManager.find_records(
+                schemas.UserDirectory,
+                [
+                    schemas.UserDirectory.workspace_id == workspace.id,
+                    schemas.UserDirectory.slack_user_id == author_id,
+                    schemas.UserDirectory.deleted_at.is_(None),
+                ],
+            )
+            author_email = author_rows[0].email if author_rows else None
+        if not author_email and client is not None:
+            looked_up = helpers.parse_mentioned_users(f"<@{author_id}>", client)
+            if looked_up:
+                author_email = looked_up[0].get("email")
+        people.append(
+            helpers.build_people_entry(author_id, name=author_name, email=author_email, avatar_url=author_icon)
+        )
+        seen.add(author_id)
     return people
 
 
@@ -116,7 +152,7 @@ def _enrich_event_fields_for_sync(body: dict, client: WebClient, ctx: EventConte
         ctx["msg_text"] = helpers.choose_message_text(event_text, layout_blocks)
         ctx["content_blocks"] = layout_blocks
 
-    _fold_event_attachments(event, ctx)
+    _fold_event_attachments(event, ctx, client)
     mention_text = "\n".join(
         part for part in (ctx.get("msg_text") or "", helpers.text_from_attachments(ctx.get("attachments"))) if part
     )
@@ -132,28 +168,82 @@ def _enrich_event_fields_for_sync(body: dict, client: WebClient, ctx: EventConte
     return ctx
 
 
-def _fold_event_attachments(event: dict, ctx: EventContext) -> None:
+_THREAD_TS_IN_LINK = re.compile(r"[?&](?:amp;)?thread_ts=(\d+\.\d+)")
+
+
+def _permalink_message_ts(digits: str) -> str:
+    if len(digits) > 6:
+        return f"{digits[:-6]}.{digits[-6:]}"
+    return digits
+
+
+def _fill_share_card_authors(raw_attachments: list[dict], cards: list[dict], client: WebClient | None) -> None:
+    """Fill a missing quoted user id and the source display name on each card.
+
+    The id comes from the card, or from one read of the linked message. The
+    display name comes from ``get_user_info`` (``profile.display_name`` only),
+    or from the fetched message's ``username`` when that profile name is blank.
+    A failed read is logged and the card still syncs.
+    """
+    shares = [item for item in raw_attachments if helpers.is_share_attachment(item)]
+    quote_cards = [card for card in cards if helpers.is_share_card(card)]
+    for raw, card in zip(shares, quote_cards, strict=False):
+        user_id = card.get("author_user_id") if isinstance(card.get("author_user_id"), str) else ""
+        url = card.get("from_url") or raw.get("from_url") or raw.get("original_url")
+        message = None
+        key = helpers.get_message_link_key(url)
+        if not user_id and key and client is not None:
+            thread = _THREAD_TS_IN_LINK.search(url) if isinstance(url, str) else None
+            try:
+                message = helpers.fetch_source_message(
+                    client,
+                    key[0],
+                    _permalink_message_ts(key[1]),
+                    thread_ts=thread.group(1) if thread else None,
+                )
+            except Exception as exc:
+                from helpers.slack_api import slack_error_code
+
+                log_warning(
+                    "share_author_lookup_failed",
+                    channel_id=key[0],
+                    error=slack_error_code(exc) or type(exc).__name__,
+                )
+                message = None
+            fetched = message.get("user") if isinstance(message, dict) else None
+            if isinstance(fetched, str) and fetched:
+                user_id = fetched
+                card["author_user_id"] = user_id
+        display = None
+        if user_id and client is not None:
+            display, _icon = helpers.get_user_info(client, user_id)
+        if not (isinstance(display, str) and display.strip()) and isinstance(message, dict):
+            username = message.get("username")
+            if isinstance(username, str) and username.strip() and "<@" not in username:
+                display = username
+        if isinstance(display, str) and display.strip() and "<@" not in display:
+            card["author_display_name"] = display.strip()
+
+
+def _fold_event_attachments(event: dict, ctx: EventContext, client: WebClient | None = None) -> None:
     """Copy forwards and other attachments Slack already delivered on this event.
 
-    A forward and a bare link to a message copy the same way: the author's
-    words, the labeled link (``{name} in #channel (Workspace)``), then the card.
-    The name is the card's, noted for the label (``note_message_link_names``).
-    A link the author wrote their own words for keeps them and gets no card.
-    The source Channel's privacy is not a second gate.
+    A forward and a message preview become the same card. A link the author
+    wrote their own words for keeps them and gets no card. The source Channel's
+    privacy is not another gate.
     """
     raw = helpers.get_event_attachments(event)
-    helpers.note_message_link_names(raw)
     event_text = helpers.safe_get(event, "text") or helpers.safe_get(event, "message", "text")
     raw = helpers.drop_previews_of_labeled_links(raw, event_text, helpers.get_event_layout_blocks(event))
     ctx["attachments"] = helpers.build_attachments_for_sync(raw)
+    _fill_share_card_authors(raw, ctx["attachments"], client)
     ctx["share_files"] = helpers.get_share_files(raw)
-    forward_links = helpers.get_share_permalinks(raw)
-    if forward_links:
-        ctx["msg_text"], ctx["content_blocks"] = helpers.append_link_lines(
-            ctx.get("msg_text"),
-            ctx.get("content_blocks"),
-            forward_links,
-        )
+    # Known only by id: ``_build_file_context`` reads each one with ``files.info``.
+    ctx["quote_file_ids"] = [item["id"] for item in ctx["share_files"] if set(item) == {"id"}]
+    # An edit writes the quote again, with its photos. The copy still has the message's own files.
+    is_edit = helpers.safe_get(event, "subtype") == "message_changed"
+    own_ids = [] if is_edit else ctx.get("block_file_ids") or []
+    ctx["block_file_ids"] = [*own_ids, *ctx["quote_file_ids"]]
 
 
 def _get_source_permalink(client: WebClient, channel_id: str | None, ts: str | None) -> str | None:
@@ -434,28 +524,28 @@ def _build_file_context(
     direct_files: list[dict] = []
     is_edit = event_subtype in ("message_changed", "message_deleted")
 
-    if not is_edit:
-        hosted = list(files) if isinstance(files, list) else []
-        seen = {item.get("id") for item in hosted if isinstance(item, dict) and item.get("id")}
-        for file_id in block_file_ids or []:
-            if file_id in seen:
-                continue
-            try:
-                info = client.files_info(file=file_id)
-            except Exception as exc:
-                from helpers.slack_api import slack_error_code
+    hosted = list(files) if isinstance(files, list) and not is_edit else []
+    seen = {item.get("id") for item in hosted if isinstance(item, dict) and item.get("id")}
+    for file_id in block_file_ids or []:
+        if file_id in seen:
+            continue
+        try:
+            info = client.files_info(file=file_id)
+        except Exception as exc:
+            from helpers.slack_api import slack_error_code
 
-                log_error(
-                    "file_share_failed",
-                    reason="files_info_failed",
-                    file_id=file_id,
-                    error=slack_error_code(exc),
-                )
-                continue
-            file_obj = info.get("file") if isinstance(info, dict) or hasattr(info, "get") else None
-            if isinstance(file_obj, dict):
-                hosted.append(file_obj)
-                seen.add(file_id)
+            log_error(
+                "file_share_failed",
+                reason="files_info_failed",
+                file_id=file_id,
+                error=slack_error_code(exc),
+            )
+            continue
+        file_obj = info.get("file") if isinstance(info, dict) or hasattr(info, "get") else None
+        if isinstance(file_obj, dict):
+            hosted.append(file_obj)
+            seen.add(file_id)
+    if hosted or (not is_edit and (files or block_file_ids)):
         direct_files = helpers.download_slack_files(hosted, client, logger)
 
     # Public GIF/image URLs (GIPHY, Slack GIF picker) stay on the message even
@@ -526,7 +616,7 @@ def _handle_new_post(
         source_workspace_id=source_workspace.id,
         source_team_id=ctx.get("team_id"),
         source_sync_channel_id=source_sync_channel.id,
-        people=_build_envelope_people(ctx, user_id, user_name, user_profile_url, source_workspace),
+        people=_build_envelope_people(ctx, user_id, user_name, user_profile_url, source_workspace, client),
         text=ctx.get("msg_text") or "",
         blocks=ctx.get("content_blocks") or [],
         file_refs=direct_files or [],
@@ -609,7 +699,7 @@ def _handle_thread_reply(
         source_workspace_id=source_workspace.id,
         source_team_id=ctx.get("team_id"),
         source_sync_channel_id=source_sync_channel.id,
-        people=_build_envelope_people(ctx, user_id, user_name, user_profile_url, source_workspace),
+        people=_build_envelope_people(ctx, user_id, user_name, user_profile_url, source_workspace, client),
         text=ctx.get("msg_text") or "",
         blocks=ctx.get("content_blocks") or [],
         file_refs=direct_files or [],
@@ -670,6 +760,7 @@ def _handle_message_edit(
     logger: Logger,
     ctx: EventContext,
     photo_blocks: list[dict],
+    direct_files: list[dict] | None = None,
 ) -> bool | None:
     """Publish an edited message through the target pipeline.
 
@@ -694,9 +785,10 @@ def _handle_message_edit(
         source_workspace_id=workspace.id,
         source_team_id=ctx.get("team_id"),
         source_sync_channel_id=source_sync_channel.id,
-        people=_build_envelope_people(ctx, user_id, None, None, workspace),
+        people=_build_envelope_people(ctx, user_id, None, None, workspace, client),
         text=ctx.get("msg_text") or "",
         blocks=ctx.get("content_blocks") or [],
+        file_refs=direct_files or [],
         images=photo_blocks,
         attachments=ctx.get("attachments") or None,
         source_user_id=user_id,
@@ -760,10 +852,9 @@ def _handle_message_delete(
 def _is_own_bot_message(body: dict, client: WebClient, context: dict) -> bool:
     """Return *True* if the event was generated by SyncBot itself.
 
-    Compares the ``bot_id`` in the event payload against SyncBot's own
-    bot ID.  This replaces the old blanket ``bot_message`` filter so
-    that messages from *other* bots are synced normally while SyncBot's
-    own re-posts are still ignored (preventing infinite loops).
+    Compares the ``bot_id`` in the event payload against SyncBot's own bot id.
+    Messages from other bots are synced. SyncBot's own posts are skipped, or
+    they would loop.
     """
     event = body.get("event", {})
     event_bot_id = (
@@ -1102,22 +1193,33 @@ def respond_to_message_event(
                     ctx.get("content_blocks"),
                     link_files,
                 )
-            # A forward's own files. Only a create uploads, so an edit never downloads them.
-            forward_files = [
-                item
-                for item in (ctx.get("share_files") or [])
-                if is_create and not helpers.is_outside_file(item) and not helpers.get_link_only_file_url(item)
-            ]
+            forward_files = ctx.get("share_files") or []
             if forward_files:
-                forward_downloads = _download_forward_files(forward_files, client, logger, team_id, user_id)
-                forward_missing = len(forward_downloads) < len(forward_files)
-                direct_files = list(direct_files) + forward_downloads
+                have = {str(item.get("slack_file_id")) for item in direct_files if item.get("slack_file_id")}
+                needed = [item for item in forward_files if str(item.get("id") or "") not in have]
+                forward_downloads = _download_forward_files(needed, client, logger, team_id, user_id) if needed else []
+                direct_files = list(direct_files) + [
+                    item for item in forward_downloads if str(item.get("slack_file_id") or "") not in have
+                ]
+                present = have | {str(item.get("slack_file_id")) for item in direct_files if item.get("slack_file_id")}
+                forward_missing = any(str(item.get("id") or "") not in present for item in forward_files)
         else:
             # Origin PostMeta still needed for later join/thread/reaction; skip Slack.
             photo_blocks, direct_files = [], []
 
         has_files = bool(photo_blocks or direct_files)
-        own_downloads = len(direct_files) - len(forward_downloads)
+        quote_ids = {str(file_id) for file_id in (ctx.get("quote_file_ids") or [])}
+        own_ids = {
+            str(item.get("id"))
+            for item in (
+                helpers.safe_get(file_body, "event", "files")
+                or helpers.safe_get(file_body, "event", "message", "files")
+                or []
+            )
+            if isinstance(item, dict) and item.get("id")
+        }
+        own_ids.update(str(file_id) for file_id in (ctx.get("block_file_ids") or []) if str(file_id) not in quote_ids)
+        own_downloads = sum(1 for item in direct_files if str(item.get("slack_file_id") or "") in own_ids)
         text_blank = not (ctx.get("msg_text") or "").strip()
         download_files = (
             helpers.safe_get(file_body, "event", "files")
@@ -1133,19 +1235,14 @@ def respond_to_message_event(
             isinstance(item, dict) and (helpers.get_link_only_file_url(item) or helpers.is_outside_file(item))
             for item in download_files
         )
-        file_missing = bool(
+        file_missing = forward_missing or bool(
             is_create
             and has_targets
+            and not only_links
             and (
-                forward_missing
-                or (
-                    not only_links
-                    and (
-                        (expected_files and own_downloads < len(expected_files))
-                        or (this_message_files and not (photo_blocks or own_downloads))
-                        or (hosted_media and is_new_file_share and not (photo_blocks or own_downloads))
-                    )
-                )
+                (expected_files and own_downloads < len(expected_files))
+                or (this_message_files and not (photo_blocks or own_downloads))
+                or (hosted_media and is_new_file_share and not (photo_blocks or own_downloads))
             )
         )
         has_body = not text_blank or bool(ctx.get("content_blocks")) or bool(ctx.get("attachments")) or has_files
@@ -1201,7 +1298,7 @@ def respond_to_message_event(
             return _handle_thread_reply(body, client, logger, ctx, photo_blocks, direct_files)
         if event_subtype == "message_changed":
             if has_targets:
-                return _handle_message_edit(client, logger, ctx, photo_blocks)
+                return _handle_message_edit(client, logger, ctx, photo_blocks, direct_files)
             return
         if event_subtype == "message_deleted":
             deleted_by = helpers.safe_get(body, "event", "previous_message", "user") or user_id

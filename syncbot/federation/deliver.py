@@ -49,14 +49,16 @@ def _strip_local_file_refs(file_refs: list[dict] | None) -> list[dict]:
         sha256 = item.get("sha256")
         if not sha256:
             continue
-        out.append(
-            {
-                "sha256": sha256,
-                "name": item.get("name") or "file",
-                "mimetype": item.get("mimetype") or "application/octet-stream",
-                "size": int(item.get("size") or 0),
-            }
-        )
+        copied = {
+            "sha256": sha256,
+            "name": item.get("name") or "file",
+            "mimetype": item.get("mimetype") or "application/octet-stream",
+            "size": int(item.get("size") or 0),
+        }
+        slack_file_id = item.get("slack_file_id")
+        if slack_file_id:
+            copied["slack_file_id"] = str(slack_file_id)
+        out.append(copied)
     return out
 
 
@@ -85,7 +87,6 @@ def build_remote_envelope(
         remote["target_ts"] = slack_message_ts(remote.get("target_ts"))
     for ref in remote.get("file_refs") or []:
         ref.pop("path", None)
-        ref.pop("slack_file_id", None)
         ref.pop("fetch_url", None)
     return remote
 
@@ -336,15 +337,31 @@ def deliver_remote(
         (KIND_REACTION, ACTION_REMOVE): push_reaction,
     }.get((kind, action))
     if push:
+        file_refs = list(envelope.get("file_refs") or [])
+        if action == ACTION_EDIT and stage_files and file_refs and not _stage_files_to_peer(fed_ws, file_refs):
+            _note_failure(errors, "stage_failed")
+            return []
         remote = build_remote_envelope(envelope, channel_id, sync_uid=sync_uid)
         result = push(fed_ws, remote)
         status = (result or {}).get("_http_status")
+        error = (result or {}).get("error")
+        if action == ACTION_EDIT and status == 409 and file_refs and error == "incomplete_file":
+            if not _stage_files_to_peer(fed_ws, file_refs):
+                _note_failure(errors, "stage_failed")
+                return []
+            result = push(fed_ws, remote)
+            status = (result or {}).get("_http_status")
+            error = (result or {}).get("error")
+            if status == 409 and error == "incomplete_file":
+                log_warning("deliver_remote_incomplete_files", channel_id=channel_id, post_id=envelope.get("post_id"))
+                _note_failure(errors, "incomplete_file")
+                return []
         if result is None or status not in (None, 200):
             log_warning(
                 "deliver_remote_failed",
                 channel_id=channel_id,
                 status=status,
-                error=(result or {}).get("error"),
+                error=error,
                 post_id=envelope.get("post_id"),
             )
             _note_failure(errors, _get_failed_call_code(result, status))

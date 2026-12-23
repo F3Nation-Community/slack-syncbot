@@ -131,11 +131,10 @@ class TestMessageSubtypeAllowlist:
             respond_to_message_event(body, MagicMock(), MagicMock(), {})
         new_post.assert_called_once()
         ctx = new_post.call_args.args[3]
-        assert ctx["msg_text"] == "<https://workspace-a.slack.com/archives/C0GENERAL/p1733497200423469>"
+        assert "archives/C0GENERAL" not in (ctx["msg_text"] or "")
         card = ctx["attachments"][0]
-        assert set(card) == {"fallback", "blocks"}
-        header = card["blocks"][0]["elements"][-1]["text"]
-        assert header.startswith("*<https://workspace-a.slack.com/archives/C0GENERAL/p1733497200423469|Ada Lovelace>*")
+        assert card["author_user_id"] == ""
+        assert "Ada Lovelace" not in str(card)
         assert card["blocks"][-1] == {"type": "section", "text": {"type": "mrkdwn", "text": "test message"}}
 
 
