@@ -65,11 +65,6 @@ def _get_groups_for_workspace(workspace_id: int) -> list[tuple[WorkspaceGroup, W
     return results
 
 
-def _get_group_members(group_id: int) -> list[WorkspaceGroupMember]:
-    """Return all active members of a group."""
-    return helpers.get_group_members(group_id)
-
-
 def _get_workspace_info(workspace: Workspace) -> dict:
     """Fetch workspace icon URL and domain from the Slack API (cached 24h)."""
     result: dict[str, str | None] = {"icon_url": None, "domain": None, "raw_domain": None}

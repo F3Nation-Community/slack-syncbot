@@ -525,7 +525,7 @@ API Gateway has been replaced by Lambda Function URLs.
 
 **Existing stacks upgrading from v1.0.x:** CloudFormation can reject **changesets** with `AWS::EarlyValidation::ResourceExistenceCheck` when a single update removes one kind of resource (for example API Gateway) and adds another (for example a Lambda Function URL). **`sam deploy` always creates a changeset**, so that path can fail.
 
-**Automatic retry:** The AWS deploy script ([infra/aws/scripts/deploy.sh](infra/aws/scripts/deploy.sh)) and GitHub Actions ([infra/aws/scripts/ci_sam_deploy_with_fallback.sh](infra/aws/scripts/ci_sam_deploy_with_fallback.sh)) try `sam deploy` first; if the failure output contains `EarlyValidation::ResourceExistenceCheck`, they **retry using `aws cloudformation update-stack`** (no changeset), which bypasses that validation. No flags are required for most migrations.
+**Automatic retry:** The AWS deploy script ([infra/aws/scripts/deploy.sh](../infra/aws/scripts/deploy.sh)) and GitHub Actions ([infra/aws/scripts/ci_sam_deploy_with_fallback.sh](../infra/aws/scripts/ci_sam_deploy_with_fallback.sh)) try `sam deploy` first; if the failure output contains `EarlyValidation::ResourceExistenceCheck`, they **retry using `aws cloudformation update-stack`** (no changeset), which bypasses that validation. No flags are required for most migrations.
 
 **Optional:** Pass **`--update-stack`** to `./deploy.sh` to skip the initial `sam deploy` and go straight to `update-stack` when you already know the changeset will fail (saves one failed attempt).
 

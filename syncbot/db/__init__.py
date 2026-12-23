@@ -688,12 +688,6 @@ class DbManager:
 
     @staticmethod
     @_with_retry
-    def delete_record(cls: T, id, schema=None):
-        with write_session(schema) as session:
-            session.query(cls).filter(cls.get_id() == id).delete()
-
-    @staticmethod
-    @_with_retry
     def delete_records(cls: T, filters, schema=None):
         with write_session(schema) as session:
             session.query(cls).filter(and_(*filters)).delete()

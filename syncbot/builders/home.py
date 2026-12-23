@@ -10,7 +10,6 @@ from slack_sdk.web import WebClient
 
 import helpers
 from builders._common import (
-    _get_group_members,
     _get_groups_for_workspace,
     _get_workspace_info,
 )
@@ -116,7 +115,7 @@ def _home_tab_content_hash(
     pending_ids = tuple(sorted(inv.id for inv in pending_invites))
     group_payload: list[tuple] = []
     for group, _ in my_groups:
-        members = _get_group_members(group.id)
+        members = helpers.get_active_members(group.id)
         syncs = DbManager.find_records(Sync, [Sync.group_id == group.id])
         sync_ids = [s.id for s in syncs]
         channels_by_sync, ch_by_ws, mapped_by_ws = _prefetch_group_channel_and_mapping_counts(group.id, sync_ids)
@@ -642,7 +641,7 @@ def _build_group_section(
     """Append blocks for a single workspace group."""
     blocks.append(divider())
 
-    all_members = _get_group_members(group.id)
+    all_members = helpers.get_active_members(group.id)
     other_members = [member for member in all_members if member.workspace_id != workspace_record.id]
 
     is_owner = helpers.is_workspace_owner(group.id, workspace_record.id)

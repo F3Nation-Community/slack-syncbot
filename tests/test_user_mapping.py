@@ -28,6 +28,7 @@ from helpers.user_map import (  # noqa: E402
     ensure_mapped_target_user_id,
     format_last_auto_map_line,
     get_display_name_and_icon_for_synced_message,
+    resolve_mention_for_workspace,
     run_auto_map_for_workspace,
     seed_user_mappings,
 )
@@ -541,6 +542,54 @@ class TestEnsureMappedTargetUserId:
         ):
             uid = ensure_mapped_target_user_id("U_SRC", 1, 2, target_client=MagicMock())
         assert uid is None
+
+    def test_a_person_with_no_email_gets_no_row(self):
+        profile = {"email": "", "display_name": "Ada", "real_name": "Ada Lovelace"}
+        with (
+            patch("helpers.user_map._mapping_row_for_pair", return_value=None),
+            patch("helpers.user_map._source_profile_from_directory", return_value=profile),
+            patch("helpers.user_map._persist_mapping_row") as persist,
+        ):
+            uid = ensure_mapped_target_user_id("U_SRC", 1, 2, target_client=MagicMock())
+        assert uid is None
+        persist.assert_not_called()
+
+    def test_a_cleared_display_name_clears_the_mapping_rows(self):
+        from helpers.user_map import _upsert_single_user_to_directory
+
+        member = {"id": "U_SRC", "profile": {"display_name": "", "real_name": "Ada Lovelace"}}
+        row = SimpleNamespace(id=5, source_display_name="Ada")
+        with (
+            patch("helpers.user_map.DbManager.find_records", side_effect=[[], [row]]),
+            patch("helpers.user_map.DbManager.create_record"),
+            patch("helpers.user_map.DbManager.update_records") as update,
+        ):
+            _upsert_single_user_to_directory(member, 1)
+        assert list(update.call_args.args[2].values()) == [""]
+
+    def test_a_person_with_no_display_name_stores_none_and_is_shown_as_someone(self):
+        """Not their real name and not their Slack id, in the row or on the copy."""
+        profile = {"email": "ada@example.com", "display_name": "", "real_name": "Ada Lovelace"}
+        with (
+            patch("helpers.user_map._mapping_row_for_pair", return_value=None),
+            patch("helpers.user_map._source_profile_from_directory", return_value=profile),
+            patch("helpers.user_map.DbManager.find_records", return_value=[]),
+            patch("helpers.user_map._persist_mapping_row") as persist,
+        ):
+            target_client = MagicMock()
+            target_client.users_lookupByEmail.return_value = {"ok": False}
+            ensure_mapped_target_user_id("U_SRC", 1, 2, target_client=target_client)
+        assert persist.call_args.kwargs["display_name"] is None
+
+        row = SimpleNamespace(target_user_id=None, source_display_name=None, map_method="none")
+        with (
+            patch("helpers.user_map._mapping_row_for_pair", return_value=row),
+            patch("helpers.user_map._is_mapping_fresh", return_value=True),
+            patch("helpers.user_map.get_workspace_by_id", return_value=SimpleNamespace(id=1)),
+            patch("helpers.user_map.resolve_workspace_name", return_value="Workspace A"),
+        ):
+            label = resolve_mention_for_workspace(MagicMock(), "U_SRC", 1, MagicMock(), 2)
+        assert label == "`Someone (Workspace A)`"
 
     def test_home_invalidate_failure_still_returns_mapped_id(self):
         target = SimpleNamespace(

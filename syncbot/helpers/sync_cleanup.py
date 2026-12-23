@@ -191,7 +191,6 @@ def purge_workspace(workspace_id: int) -> bool:
     )
     _cache_delete_prefix(f"workspace_setting:{workspace_id}:")
 
-    # delete_record(Workspace, ...) would filter on team_id, not id.
     DbManager.delete_records(schemas.Workspace, [schemas.Workspace.id == workspace_id])
 
     # The retention purge is the only involuntary loss of ownership. It promotes

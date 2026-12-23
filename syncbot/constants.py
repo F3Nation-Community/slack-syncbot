@@ -114,8 +114,6 @@ def _has_real_bot_token() -> bool:
 
 HAS_REAL_BOT_TOKEN: bool = _has_real_bot_token()
 
-WARNING_BLOCK = "WARNING_BLOCK"
-
 # ---------------------------------------------------------------------------
 # User-mapping TTLs (seconds)
 #

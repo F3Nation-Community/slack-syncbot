@@ -148,11 +148,6 @@ def get_allowed_local_workspace_ids(instance_id: str) -> set[int]:
     return ws_ids
 
 
-# Routing uses stub workspaces (``Workspace.instance_id``) via
-# ``helpers.workspace_kind.peer_for_workspace`` — there is no
-# ``get_federated_workspace_for_sync`` anymore.
-
-
 def is_request_for_team(context: dict | None, team_id: str | None) -> bool:
     """True when this request was authorized for *team_id*.
 
@@ -643,18 +638,6 @@ def get_groups_for_workspace(workspace_id: int) -> list[schemas.WorkspaceGroup]:
     )
 
 
-def get_group_members(group_id: int) -> list[schemas.WorkspaceGroupMember]:
-    """Return all active members of a group."""
-    return DbManager.find_records(
-        schemas.WorkspaceGroupMember,
-        [
-            schemas.WorkspaceGroupMember.group_id == group_id,
-            schemas.WorkspaceGroupMember.status == "active",
-            schemas.WorkspaceGroupMember.deleted_at.is_(None),
-        ],
-    )
-
-
 def resolve_workspace_name(workspace: schemas.Workspace) -> str:
     """Return a human-readable name for a workspace."""
     if workspace.workspace_name:
@@ -681,29 +664,6 @@ def resolve_workspace_name(workspace: schemas.Workspace) -> str:
             )
 
     return workspace.team_id or f"Workspace {workspace.id}"
-
-
-def resolve_channel_name(channel_id: str, workspace=None) -> str:
-    """Resolve a channel ID to a human-readable name."""
-    if not channel_id:
-        return channel_id
-
-    cache_key = f"chan_name:{channel_id}"
-    cached = _cache_get(cache_key)
-    if cached:
-        return cached
-
-    ch_name = lookup_channel_name(channel_id, workspace)
-    ws_name = getattr(workspace, "workspace_name", None) if workspace else None
-
-    if ws_name:
-        result = f"#{ch_name} ({ws_name})"
-    else:
-        result = f"#{ch_name}"
-
-    if ch_name != channel_id:
-        _cache_set(cache_key, result, ttl=3600)
-    return result
 
 
 def stored_channel_name(channel_id: str, workspace_id: int | None) -> str | None:

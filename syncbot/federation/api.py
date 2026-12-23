@@ -27,12 +27,12 @@ from helpers.envelope import (
     KIND_REACTION,
 )
 from helpers.export_import import invalidate_home_tab_caches_for_team
-from helpers.files import clear_request_file_pins
+from helpers.files import clear_request_file_pins, pin_hashed_file
 from helpers.group_roles import get_owner_team_ids_blocking_stub_pause
-from helpers.message_blocks import rewrite_content_blocks, trim_target_blocks
+from helpers.message_blocks import rewrite_attachments, rewrite_content_blocks, trim_target_blocks
+from helpers.slack_ts import slack_message_ts
 from helpers.sync_apply import apply_target
 from helpers.sync_participation import channel_subscribes
-from helpers.user_action_echo import slack_message_ts
 from helpers.workspace import (
     get_allowed_local_workspace_ids,
     invalidate_fed_ws_for_sync_cache,
@@ -199,40 +199,53 @@ def _ingest_envelope_people(envelope: dict, stub_workspace_id: int | None) -> No
         uid = str(person.get("user_id") or "").strip()
         if not uid:
             continue
-        email = (person.get("email") or "").strip() or None
-        name = (person.get("name") or "").strip() or None
-        existing = DbManager.find_records(
-            schemas.UserDirectory,
-            [
-                schemas.UserDirectory.workspace_id == stub_workspace_id,
-                schemas.UserDirectory.slack_user_id == uid,
-            ],
-        )
-        if existing:
-            row = existing[0]
-            updates = {}
-            if email and email != row.email:
-                updates[schemas.UserDirectory.email] = email
-            if name and name != (row.display_name or row.real_name):
-                updates[schemas.UserDirectory.display_name] = name[:100]
-            if updates:
-                updates[schemas.UserDirectory.updated_at] = now
-                updates[schemas.UserDirectory.deleted_at] = None
-                DbManager.update_records(
-                    schemas.UserDirectory,
-                    [schemas.UserDirectory.id == row.id],
-                    updates,
-                )
-        else:
-            DbManager.create_record(
-                schemas.UserDirectory(
-                    workspace_id=stub_workspace_id,
-                    slack_user_id=uid,
-                    email=email,
-                    display_name=name[:100] if name else None,
-                    updated_at=now,
-                )
+        try:
+            _ingest_one_envelope_person(person, stub_workspace_id, now)
+        except Exception:
+            log_warning(
+                "federation_person_ingest_failed",
+                workspace_id=stub_workspace_id,
+                user_id=uid,
             )
+
+
+def _ingest_one_envelope_person(person: dict, stub_workspace_id: int, now: datetime) -> None:
+    """Store one envelope person on the source stub directory."""
+    uid = str(person.get("user_id") or "").strip()
+    email = (person.get("email") or "").strip() or None
+    name = (person.get("name") or "").strip() or None
+    existing = DbManager.find_records(
+        schemas.UserDirectory,
+        [
+            schemas.UserDirectory.workspace_id == stub_workspace_id,
+            schemas.UserDirectory.slack_user_id == uid,
+        ],
+    )
+    if existing:
+        row = existing[0]
+        updates = {}
+        if email and email != row.email:
+            updates[schemas.UserDirectory.email] = email
+        if name and name != (row.display_name or ""):
+            updates[schemas.UserDirectory.display_name] = name[:100]
+        if updates:
+            updates[schemas.UserDirectory.updated_at] = now
+            updates[schemas.UserDirectory.deleted_at] = None
+            DbManager.update_records(
+                schemas.UserDirectory,
+                [schemas.UserDirectory.id == row.id],
+                updates,
+            )
+    else:
+        DbManager.create_record(
+            schemas.UserDirectory(
+                workspace_id=stub_workspace_id,
+                slack_user_id=uid,
+                email=email,
+                display_name=name[:100] if name else None,
+                updated_at=now,
+            )
+        )
 
 
 def _inbound_image_blocks(images: list | None) -> list[dict]:
@@ -264,9 +277,9 @@ def _prepare_inbound_envelope(envelope: dict, workspace: schemas.Workspace) -> N
             envelope["images"] = _inbound_image_blocks(images)
         people = _people_by_user_id(envelope)
         source_user_id = envelope.get("source_user_id")
+        bot_token = helpers.get_bot_token(workspace)
+        ws_client = WebClient(token=bot_token) if bot_token else None
         if source_user_id and not envelope.get("mapped_user_id"):
-            bot_token = helpers.get_bot_token(workspace)
-            ws_client = WebClient(token=bot_token) if bot_token else None
             mapped = _ensure_federated_author_mapped(str(source_user_id), workspace.id, ws_client)
             if mapped:
                 envelope["mapped_user_id"] = mapped
@@ -275,6 +288,11 @@ def _prepare_inbound_envelope(envelope: dict, workspace: schemas.Workspace) -> N
                 envelope["user_name"] = person.get("name")
             if not envelope.get("user_avatar_url") and person.get("avatar_url"):
                 envelope["user_avatar_url"] = person.get("avatar_url")
+        for uid, person in people.items():
+            if uid == str(source_user_id or ""):
+                continue
+            if (person.get("email") or "").strip():
+                _ensure_federated_author_mapped(uid, workspace.id, ws_client)
         label = envelope.get("workspace_name") or "Remote"
         text = envelope.get("text")
         if isinstance(text, str) and text:
@@ -291,13 +309,17 @@ def _prepare_inbound_envelope(envelope: dict, workspace: schemas.Workspace) -> N
         def unmapped_label(uid: str) -> str:
             return _resolve_mentions_for_federated(f"<@{uid}>", workspace.id, label, people)
 
+        def rewrite_blocks(blocks: list[dict]) -> list[dict]:
+            return trim_target_blocks(rewrite_content_blocks(blocks, rewrite_mrkdwn, map_user_id, unmapped_label))
+
         blocks = envelope.get("blocks")
         if isinstance(blocks, list) and blocks:
-            envelope["blocks"] = trim_target_blocks(
-                rewrite_content_blocks(blocks, rewrite_mrkdwn, map_user_id, unmapped_label)
-            )
+            envelope["blocks"] = rewrite_blocks(blocks)
+        attachments = envelope.get("attachments")
+        if isinstance(attachments, list) and attachments:
+            envelope["attachments"] = rewrite_attachments(attachments, rewrite_mrkdwn, rewrite_blocks)
     except Exception:
-        log_debug(
+        log_warning(
             "federation_inbound_prepare_failed",
             workspace_id=getattr(workspace, "id", None),
         )
@@ -427,16 +449,20 @@ def _resolve_mentions_for_federated(
         if mapping and mapping.target_user_id and method != "none":
             rep = f"<@{mapping.target_user_id}>"
         elif mapping and mapping.source_display_name:
-            rep = helpers.format_unmapped_author_label(mapping.source_display_name, remote_workspace_label)
+            rep = helpers.code_ticked_display_name(mapping.source_display_name, remote_workspace_label)
         else:
             entry = dir_by_uid.get(uid)
-            display = (entry.display_name or entry.real_name) if entry else None
+            display = (
+                entry.display_name
+                if entry and isinstance(entry.display_name, str) and entry.display_name.strip()
+                else None
+            )
             if not display:
                 display = (people.get(uid) or {}).get("name")
             if display:
-                rep = helpers.format_unmapped_author_label(display, remote_workspace_label)
+                rep = helpers.code_ticked_display_name(display, remote_workspace_label)
             else:
-                rep = helpers.format_unmapped_author_label(uid, remote_workspace_label)
+                rep = helpers.code_ticked_display_name("Someone", remote_workspace_label)
         msg_text = re.sub(rf"<@{re.escape(uid)}>", rep, msg_text)
 
     return msg_text
@@ -502,14 +528,6 @@ def _trusted_peer_or_401(instance_id: str) -> tuple[int, dict] | schemas.Instanc
     if not _peer_accepted(fed_ws):
         return _UNAUTHORIZED
     return fed_ws
-
-
-def _verify_federated_request(body_str: str, headers: dict) -> schemas.Instance | None:
-    """Return the trusted peer or *None* (tests and leftover call sites)."""
-    result = _verify_known_peer(body_str, headers)
-    if isinstance(result, tuple):
-        return None
-    return result
 
 
 def _verify_known_peer(body_str: str, headers: dict) -> tuple[int, dict] | schemas.Instance:
@@ -627,11 +645,6 @@ def _resolve_channel_for_federated(
         if workspace and is_local_workspace(workspace):
             return sync_channel, workspace
     return None
-
-
-def _get_local_workspace_ids(fed_ws: schemas.Instance) -> set[int]:
-    """Return local workspace IDs allowed for *fed_ws* (allowlist, else shared groups)."""
-    return get_allowed_local_workspace_ids(fed_ws.instance_id)
 
 
 def _stub_workspace_for_peer(fed_ws: schemas.Instance, team_id: str | None = None) -> schemas.Workspace | None:
@@ -799,7 +812,7 @@ def _workspace_for_replicated_team(
 
     ws = DbManager.get_record(schemas.Workspace, id=team_id)
     if ws and is_local_workspace(ws):
-        if ws.id not in _get_local_workspace_ids(fed_ws):
+        if ws.id not in get_allowed_local_workspace_ids(fed_ws.instance_id):
             return None
         return ws
     if ws and is_stub_workspace(ws):
@@ -1090,11 +1103,42 @@ def handle_pair(body: dict, body_str: str, headers: dict) -> tuple[int, dict]:
 # ---------------------------------------------------------------------------
 
 
+def _materialize_inbound_files(envelope: dict) -> tuple[int, dict] | None:
+    """Turn inbound ``file_refs`` into local files. ``None`` when every file is ready."""
+    from federation.files import AssembleFailed, materialize_file
+
+    declared_refs = list(envelope.get("file_refs") or [])
+    if not declared_refs:
+        return None
+    file_refs = []
+    for ref in declared_refs:
+        sha256 = ref.get("sha256") if isinstance(ref, dict) else None
+        if not sha256:
+            return 409, {"error": "incomplete_file"}
+        size = int(ref.get("size") or 0)
+        try:
+            path = materialize_file(sha256, size)
+        except AssembleFailed:
+            return 409, {"error": "assemble_failed", "sha256": sha256}
+        if not path:
+            return 409, {"error": "incomplete_file", "sha256": sha256}
+        pin_hashed_file(sha256)
+        copied = {
+            "sha256": sha256,
+            "name": ref.get("name") or "file",
+            "mimetype": ref.get("mimetype") or "application/octet-stream",
+            "size": size,
+            "path": path,
+        }
+        if ref.get("slack_file_id"):
+            copied["slack_file_id"] = str(ref.get("slack_file_id"))
+        file_refs.append(copied)
+    envelope["file_refs"] = file_refs
+    return None
+
+
 def handle_message(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
     """Apply inbound create locally."""
-    from federation.files import AssembleFailed, materialize_file
-    from helpers.files import hashed_file_path, pin_hashed_file
-
     err = _validate_fields(body, ["channel_id", "post_id", "kind", "action"])
     if err:
         return 400, {"error": err}
@@ -1134,31 +1178,9 @@ def handle_message(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
         if stub_id is not None:
             envelope["source_workspace_id"] = stub_id
 
-        declared_refs = list(envelope.get("file_refs") or [])
-        file_refs = []
-        for ref in declared_refs:
-            sha256 = ref.get("sha256") if isinstance(ref, dict) else None
-            if not sha256:
-                return 409, {"error": "incomplete_file"}
-            size = int(ref.get("size") or 0)
-            try:
-                path = materialize_file(sha256, size)
-            except AssembleFailed:
-                return 409, {"error": "assemble_failed", "sha256": sha256}
-            if not path:
-                return 409, {"error": "incomplete_file", "sha256": sha256}
-            pin_hashed_file(sha256)
-            file_refs.append(
-                {
-                    "sha256": sha256,
-                    "name": ref.get("name") or "file",
-                    "mimetype": ref.get("mimetype") or "application/octet-stream",
-                    "size": size,
-                    "path": path or hashed_file_path(sha256),
-                }
-            )
-        if declared_refs:
-            envelope["file_refs"] = file_refs
+        missing = _materialize_inbound_files(envelope)
+        if missing:
+            return missing
 
         thread_post_id = envelope.get("thread_post_id")
         thread_ts = _inbound_thread_ts(thread_post_id, sync_channel.id, target_ts=target_ts)
@@ -1174,15 +1196,26 @@ def handle_message(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
             source_sync_channel=_remote_source_ref(fed_ws, body, stub_id),
             thread_ts=thread_ts,
         )
-        return 200, {
-            "ok": True,
+        answer = {
+            "ok": not (outcome.error and not outcome.ts),
             "ts": outcome.ts,
             "posted_as_user_id": outcome.posted_as_user_id,
         }
+        if outcome.error:
+            answer["error"] = outcome.error
+        return 200, answer
 
     except Exception:
         log_error("federation_message_error", channel_id=channel_id, exc_info=True)
         return 500, {"error": "internal_error"}
+
+
+def _build_applied_answer(count_key: str, count: int, error: str | None) -> dict:
+    """An edit or delete answer. ``ok: false`` with ``error`` when no copy changed."""
+    answer: dict = {"ok": not (error and not count), count_key: count}
+    if error:
+        answer["error"] = error
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -1223,24 +1256,32 @@ def handle_message_edit(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict
     envelope["action"] = ACTION_EDIT
     if stub_id is not None:
         envelope["source_workspace_id"] = stub_id
+    missing = _materialize_inbound_files(envelope)
+    if missing:
+        return missing
     _prepare_inbound_envelope(envelope, workspace)
 
     source_ref = _remote_source_ref(fed_ws, body, stub_id)
     updated = 0
+    error = None
     for post_meta in post_records:
         try:
-            apply_target(
+            outcome = apply_target(
                 dict(envelope),
                 sync_channel,
                 workspace,
                 source_sync_channel=source_ref,
                 target_post_meta=post_meta,
             )
-            updated += 1
         except Exception:
             log_warning("federation_edit_failed", channel_id=channel_id, ts=slack_message_ts(post_meta.ts))
+            error = error or "internal_error"
+            continue
+        error = error or outcome.error
+        if outcome.applied or not outcome.error:
+            updated += 1
 
-    return 200, {"ok": True, "updated": updated}
+    return 200, _build_applied_answer("updated", updated, error)
 
 
 # ---------------------------------------------------------------------------
@@ -1284,20 +1325,25 @@ def handle_message_delete(body: dict, fed_ws: schemas.Instance) -> tuple[int, di
 
     source_ref = _remote_source_ref(fed_ws, body, stub_id)
     deleted = 0
+    error = None
     for post_meta in post_records:
         try:
-            apply_target(
+            outcome = apply_target(
                 dict(envelope),
                 sync_channel,
                 workspace,
                 source_sync_channel=source_ref,
                 target_post_meta=post_meta,
             )
-            deleted += 1
         except Exception:
             log_warning("federation_delete_failed", channel_id=channel_id, ts=slack_message_ts(post_meta.ts))
+            error = error or "internal_error"
+            continue
+        error = error or outcome.error
+        if outcome.applied or not outcome.error:
+            deleted += 1
 
-    return 200, {"ok": True, "deleted": deleted}
+    return 200, _build_applied_answer("deleted", deleted, error)
 
 
 # ---------------------------------------------------------------------------
@@ -1468,7 +1514,7 @@ def handle_users(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
             count=len(remote_users),
         )
 
-    allowed_ws_ids = _get_local_workspace_ids(fed_ws)
+    allowed_ws_ids = get_allowed_local_workspace_ids(fed_ws.instance_id)
 
     local_users = []
     for ws_id in allowed_ws_ids:

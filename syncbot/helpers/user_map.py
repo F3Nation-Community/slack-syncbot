@@ -13,7 +13,11 @@ import constants
 from db import DbManager, schemas
 from helpers._cache import _CACHE, _USER_INFO_CACHE_TTL, _cache_get, _cache_set
 from helpers.core import code_ticked_display_name, safe_get
-from helpers.message_blocks import is_url_display_text
+from helpers.message_blocks import (
+    is_url_display_text,
+    rewrite_attachments,
+    rewrite_content_blocks,
+)
 from helpers.slack_api import _users_info, get_user_info, slack_retry
 from helpers.workspace import (
     get_bot_token,
@@ -40,7 +44,8 @@ def _get_user_profile(client: WebClient, user_id: str) -> dict[str, Any] | None:
         return None
 
     profile = safe_get(res, "user", "profile") or {}
-    user_name = profile.get("display_name") or profile.get("real_name") or user_id
+    display_name = profile.get("display_name")
+    user_name = display_name.strip() if isinstance(display_name, str) and display_name.strip() else "Someone"
     email = profile.get("email")
 
     result: dict[str, Any] = {"user_name": user_name, "email": email}
@@ -100,7 +105,6 @@ def _upsert_single_user_to_directory(member: dict, workspace_id: int) -> None:
     real_name = profile.get("real_name") or ""
     email = profile.get("email")
     now = datetime.now(UTC)
-    current_name = display_name or real_name
     is_deleted = member.get("deleted", False)
 
     existing = DbManager.find_records(
@@ -150,21 +154,20 @@ def _upsert_single_user_to_directory(member: dict, workspace_id: int) -> None:
             )
         )
 
-    if current_name:
-        mappings = DbManager.find_records(
-            schemas.UserMapping,
-            [
-                schemas.UserMapping.source_workspace_id == workspace_id,
-                schemas.UserMapping.source_user_id == member["id"],
-            ],
-        )
-        for m in mappings:
-            if m.source_display_name != current_name:
-                DbManager.update_records(
-                    schemas.UserMapping,
-                    [schemas.UserMapping.id == m.id],
-                    {schemas.UserMapping.source_display_name: current_name},
-                )
+    mappings = DbManager.find_records(
+        schemas.UserMapping,
+        [
+            schemas.UserMapping.source_workspace_id == workspace_id,
+            schemas.UserMapping.source_user_id == member["id"],
+        ],
+    )
+    for m in mappings:
+        if (m.source_display_name or "") != display_name:
+            DbManager.update_records(
+                schemas.UserMapping,
+                [schemas.UserMapping.id == m.id],
+                {schemas.UserMapping.source_display_name: display_name},
+            )
 
     _CACHE.pop(f"user_info:{member['id']}", None)
 
@@ -391,10 +394,13 @@ def _persist_mapping_row(
     target_workspace_id: int,
     target_user_id: str | None,
     method: str,
-    display_name: str,
+    display_name: str | None,
     existing: schemas.UserMapping | None = None,
 ) -> None:
-    """Write or update a mapping row (including ``none`` stubs)."""
+    """Write or update a mapping row (including ``none`` stubs).
+
+    *display_name* is blank when the person has none. Each reader has its own fallback.
+    """
     now = datetime.now(UTC)
     row = existing or _mapping_row_for_pair(source_user_id, source_workspace_id, target_workspace_id)
     if row:
@@ -447,7 +453,9 @@ def ensure_mapped_target_user_id(
 
     Email only: unique target ``user_directory`` hit (case-insensitive), else one
     ``users.lookupByEmail``. Never crawls ``users.list`` or maps by name. On a
-    miss, persists a ``none`` stub so later posts skip Slack until TTL expires.
+    miss after an email try, persists a ``none`` stub so later posts skip Slack
+    until TTL expires. No email means no stub, so a later envelope that has one
+    can still map.
     """
     if not source_user_id or not source_workspace_id or not target_workspace_id:
         return None
@@ -464,21 +472,9 @@ def ensure_mapped_target_user_id(
         if not (profile and (profile.get("email") or "").strip()) and source_client is not None:
             profile = _get_source_profile_full(source_client, source_user_id)
         email = ((profile.get("email") if profile else None) or "").strip()
-        display = (
-            (profile.get("display_name") if profile else None)
-            or (profile.get("real_name") if profile else None)
-            or source_user_id
-        )
+        source_display = profile.get("display_name") if profile else None
+        display = source_display.strip() if isinstance(source_display, str) and source_display.strip() else None
         if not email:
-            _persist_mapping_row(
-                source_user_id=source_user_id,
-                source_workspace_id=source_workspace_id,
-                target_workspace_id=target_workspace_id,
-                target_user_id=None,
-                method="none",
-                display_name=display,
-                existing=existing,
-            )
             return None
 
         target_hits = DbManager.find_records(
@@ -556,20 +552,21 @@ def get_display_name_and_icon_for_synced_message(
     target_workspace_id: int,
     *,
     source_client: WebClient | None = None,
+    known_mapped_user_id: str | None = None,
 ) -> tuple[str | None, str | None, bool, str | None]:
     """Return (display_name, icon_url, is_mapped, mapped_user_id) when syncing into a target.
 
     If the source user is mapped to a user in the target workspace, returns that
     local user's display name and profile image (third element ``True``). Otherwise
-    returns the source display name and icon (``False``). Display names are shown
-    as Slack provides them — normalization is only for backend user mapping, not
-    for the posted username or mention labels. Callers omit the remote workspace
-    suffix in the posted username when ``is_mapped`` is true.
+    returns the source display name and icon (``False``). The name is
+    ``profile.display_name`` only. ``real_name`` is kept for matching people,
+    and is not shown. Callers omit the remote workspace suffix in the posted
+    username when ``is_mapped`` is true.
 
     When unmapped, may create a one-author email mapping via
     :func:`ensure_mapped_target_user_id` before falling back to the remote name.
     """
-    mapped_id = ensure_mapped_target_user_id(
+    mapped_id = known_mapped_user_id or ensure_mapped_target_user_id(
         source_user_id,
         source_workspace_id,
         target_workspace_id,
@@ -578,19 +575,16 @@ def get_display_name_and_icon_for_synced_message(
     )
     if mapped_id:
         local_name, local_icon = get_user_info(target_client, mapped_id)
-        if not local_name:
+        if not local_name and not known_mapped_user_id:
             target_profile = _source_profile_from_directory(target_workspace_id, mapped_id)
             if target_profile:
-                local_name = target_profile.get("display_name") or target_profile.get("real_name")
+                local_name = target_profile.get("display_name")
+                if not (isinstance(local_name, str) and local_name.strip()):
+                    local_name = None
         if local_name:
             return local_name, local_icon or source_icon_url, True, mapped_id
         return source_display_name, source_icon_url, True, mapped_id
     return source_display_name, source_icon_url, False, None
-
-
-def format_unmapped_author_label(display_name: str | None, source_workspace_name: str | None) -> str:
-    """Code-ticked label for an unmapped author in synced message text."""
-    return code_ticked_display_name(display_name, source_workspace_name)
 
 
 def resolve_mention_for_workspace(
@@ -612,7 +606,7 @@ def resolve_mention_for_workspace(
     source_ws_name = resolve_workspace_name(source_ws) if source_ws else None
 
     def _unmapped_label(name: str) -> str:
-        return format_unmapped_author_label(name, source_ws_name)
+        return code_ticked_display_name(name, source_ws_name)
 
     mapping = _mapping_row_for_pair(source_user_id, source_workspace_id, target_workspace_id)
     if mapping and _is_mapping_fresh(mapping):
@@ -620,18 +614,19 @@ def resolve_mention_for_workspace(
             result = f"<@{mapping.target_user_id}>"
             request_scope_set(scope_key, result)
             return result
-        result = _unmapped_label(mapping.source_display_name or source_user_id)
+        result = _unmapped_label(mapping.source_display_name or "Someone")
         request_scope_set(scope_key, result)
         return result
 
     source_profile = _get_source_profile_full(source_client, source_user_id)
     if not source_profile:
-        result = _unmapped_label(source_user_id)
+        result = _unmapped_label("Someone")
         request_scope_set(scope_key, result)
         return result
 
     target_uid, method = _get_user_map(source_user_id, source_profile, target_client, target_workspace_id)
-    display = source_profile.get("display_name") or source_profile.get("real_name") or source_user_id
+    source_display = source_profile.get("display_name")
+    display = source_display.strip() if isinstance(source_display, str) and source_display.strip() else None
     _persist_mapping_row(
         source_user_id=source_user_id,
         source_workspace_id=source_workspace_id,
@@ -644,7 +639,7 @@ def resolve_mention_for_workspace(
     if target_uid:
         result = f"<@{target_uid}>"
     else:
-        result = _unmapped_label(display)
+        result = _unmapped_label(display or "Someone")
     request_scope_set(scope_key, result)
     return result
 
@@ -661,7 +656,7 @@ def parse_mentioned_users(msg_text: str, client: WebClient) -> list[dict[str, An
         if profile:
             results.append({"user_id": uid, **profile})
         else:
-            results.append({"user_id": uid, "user_name": uid, "email": None})
+            results.append({"user_id": uid, "user_name": "Someone", "email": None})
     return results
 
 
@@ -675,44 +670,41 @@ def apply_mentioned_users(
 ) -> str:
     """Re-map @mentions from the source workspace to the target workspace."""
     msg_text = msg_text or ""
-    if not mentioned_user_info:
+    if "<@" not in msg_text:
         return msg_text
 
-    replace_list: list[str] = []
-    for user_info in mentioned_user_info:
-        uid = user_info.get("user_id", "")
+    names = {
+        user_info.get("user_id"): user_info.get("user_name")
+        for user_info in mentioned_user_info or []
+        if user_info.get("user_id")
+    }
+
+    def _replace(match: re.Match) -> str:
+        uid = match.group(1)
         try:
-            resolved = resolve_mention_for_workspace(
+            return resolve_mention_for_workspace(
                 source_client=source_client,
                 source_user_id=uid,
                 source_workspace_id=source_workspace_id,
                 target_client=target_client,
                 target_workspace_id=target_workspace_id,
             )
-            replace_list.append(resolved)
         except Exception as exc:
             log_error("failed_to_resolve_mention_for_user", uid=uid, error=str(exc))
-            fallback = user_info.get("user_name") or uid
+            fallback = names.get(uid) or "Someone"
             source_ws = get_workspace_by_id(source_workspace_id) if source_workspace_id else None
             ws_label = resolve_workspace_name(source_ws) if source_ws else None
-            replace_list.append(format_unmapped_author_label(fallback, ws_label))
+            return code_ticked_display_name(fallback, ws_label)
 
-    replace_iter = iter(replace_list)
-
-    def _replace(_match: re.Match) -> str:
-        try:
-            return next(replace_iter)
-        except StopIteration:
-            return _match.group(0)
-
-    return re.sub(r"<@\w+>", _replace, msg_text)
+    return re.sub(r"<@(\w+)>", _replace, msg_text)
 
 
 _CHANNEL_MENTION = re.compile(r"<#(C[A-Z0-9]+)(?:\|([^>]*))?>")
 # Keep pasted app.slack.com/client message URLs too; never *emit* that scheme for #channel.
+# A reply's permalink has a query (``?thread_ts=…&cid=…``). It ends at ``|``, so link text stays link text.
 _MESSAGE_PERMALINK = re.compile(
-    r"<?(https://(?:app\.slack\.com/client/T[A-Z0-9]+/(C[A-Z0-9]+)/[\d.]+|"
-    r"([a-z0-9][a-z0-9-]*)\.slack\.com/archives/(C[A-Z0-9]+)/p\d+(?:\?[^\s>]*)?))"
+    r"<?(https://(?:app\.slack\.com/client/T[A-Z0-9]+/([CDG][A-Z0-9]+)/[\d.]+|"
+    r"([a-z0-9][a-z0-9-]*)\.slack\.com/archives/([CDG][A-Z0-9]+)/p\d+(?:\?[^\s|>]*)?))"
     r"(?:\|([^>]+))?>?"
 )
 # Lookahead so greedy C[A-Z0-9]+ does not backtrack into /p permalinks.
@@ -759,18 +751,23 @@ def _message_permalink_label(
     source_client: WebClient | None,
     ws_name: str | None,
 ) -> str:
+    """``Message in #channel (Workspace)``, from what SyncBot can name."""
     place = _hash_channel_label(_lookup_channel_name(source_client, channel_id), channel_id)
     where = ws_name or domain
     if place and where:
-        return f"message in {place} ({where})"
+        return f"Message in {place} ({where})"
     if place:
-        return f"message in {place}"
+        return f"Message in {place}"
     if where:
-        return f"message in {where}"
-    return "source message"
+        return f"Message in {where}"
+    return "Message"
 
 
-def _rewrite_message_permalink(match: re.Match, source_client: WebClient | None, ws_name: str | None) -> str:
+def _rewrite_message_permalink(
+    match: re.Match,
+    source_client: WebClient | None,
+    ws_name: str | None,
+) -> str:
     url = match.group(1)
     existing = (match.group(5) or "").strip()
     if existing and not is_url_display_text(existing, url):
@@ -798,14 +795,17 @@ def resolve_channel_references(
     ``archives/C`` URLs.
 
     Message permalinks (``/archives/C…/p…``) without display text become
-    ``<url|message in #channel (Workspace)>``. Existing link text is left
-    alone.
+    ``<url|Message in #channel (Workspace)>`` (:func:`_message_permalink_label`).
+    Existing link text is left alone.
     """
     if not msg_text:
         return msg_text
 
     ws_name = resolve_workspace_name(source_workspace) if source_workspace else None
-    msg_text = _MESSAGE_PERMALINK.sub(lambda m: _rewrite_message_permalink(m, source_client, ws_name), msg_text)
+    msg_text = _MESSAGE_PERMALINK.sub(
+        lambda m: _rewrite_message_permalink(m, source_client, ws_name),
+        msg_text,
+    )
     msg_text = _CHANNEL_ARCHIVE_URL.sub(lambda m: _rewrite_channel_archive_url(m, source_client, ws_name), msg_text)
 
     pair_tuples = _CHANNEL_MENTION.findall(msg_text)
@@ -840,15 +840,9 @@ def rewrite_envelope_channel_refs(
     """
     if not source_client:
         return
-    from helpers.message_blocks import rewrite_content_blocks
-
     text = envelope.get("text")
     if isinstance(text, str) and text:
         envelope["text"] = resolve_channel_references(text, source_client, source_workspace)
-
-    blocks = envelope.get("blocks")
-    if not isinstance(blocks, list) or not blocks:
-        return
 
     def rewrite_mrkdwn(value: str) -> str:
         return resolve_channel_references(value, source_client, source_workspace)
@@ -859,7 +853,15 @@ def rewrite_envelope_channel_refs(
     def keep_unmapped(uid: str) -> str:
         return f"<@{uid}>"
 
-    envelope["blocks"] = rewrite_content_blocks(blocks, rewrite_mrkdwn, keep_user, keep_unmapped)
+    def rewrite_blocks(blocks: list[dict]) -> list[dict]:
+        return rewrite_content_blocks(blocks, rewrite_mrkdwn, keep_user, keep_unmapped)
+
+    blocks = envelope.get("blocks")
+    if isinstance(blocks, list) and blocks:
+        envelope["blocks"] = rewrite_blocks(blocks)
+    attachments = envelope.get("attachments")
+    if isinstance(attachments, list) and attachments:
+        envelope["attachments"] = rewrite_attachments(attachments, rewrite_mrkdwn, rewrite_blocks)
 
 
 def seed_user_mappings(source_workspace_id: int, target_workspace_id: int, group_id: int | None = None) -> int:
@@ -882,7 +884,7 @@ def seed_user_mappings(source_workspace_id: int, target_workspace_id: int, group
     to_create: list[schemas.UserMapping] = []
     name_updates: list[tuple[int, str]] = []
     for entry in directory:
-        current_name = entry.display_name or entry.real_name
+        current_name = entry.display_name or ""
         if entry.slack_user_id in existing_by_uid:
             mapping = existing_by_uid[entry.slack_user_id]
             if mapping.source_display_name != current_name:
@@ -999,7 +1001,8 @@ def run_auto_map_for_workspace(
         )
 
         if target_uid:
-            display = source_profile.get("display_name") or source_profile.get("real_name") or mapping.source_user_id
+            source_display = source_profile.get("display_name")
+            display = source_display.strip() if isinstance(source_display, str) and source_display.strip() else None
             DbManager.update_records(
                 schemas.UserMapping,
                 [schemas.UserMapping.id == mapping.id],

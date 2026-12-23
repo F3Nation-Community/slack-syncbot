@@ -22,7 +22,7 @@ from logging import Logger
 import requests
 from slack_sdk import WebClient
 
-from helpers.user_action_echo import slack_message_ts
+from helpers.slack_ts import slack_message_ts
 from logger import log_debug, log_error, log_info, log_warning
 
 # Slack documents 1 GB per file on every plan, including Free.
@@ -35,6 +35,10 @@ _STREAM_CHUNK = 8192
 # request timeout is what ends it.
 _TIER3_PER_MINUTE = 50
 _SHARE_LOOKUP_INTERVAL_S = 60 / _TIER3_PER_MINUTE
+# files.info is Tier 4: 100+ per minute. Slack takes about 2 to 3 seconds on a photo.
+# The limit leaves a connected instance time to answer inside the sender's 30 seconds.
+_FILE_READY_INTERVAL_S = 1
+_FILE_READY_TIMEOUT_S = 15
 
 _HASHED_PREFIX = "/tmp/sb-file-"
 _LAMBDA_LRU_BYTES = 200 * 1024 * 1024
@@ -213,29 +217,6 @@ def _download_and_hash(url: str, headers: dict | None = None) -> tuple[str, int,
         raise
 
 
-def write_bytes_hashed(data: bytes, *, expected_sha256: str | None = None) -> tuple[str, int, str]:
-    """Write *data* into the hashed cache. Returns ``(sha256, size, path)``."""
-    if len(data) > _MAX_FILE_BYTES:
-        raise ValueError(f"File exceeds {_MAX_FILE_BYTES} byte limit")
-    sha256 = hashlib.sha256(data).hexdigest()
-    if expected_sha256 and sha256 != expected_sha256:
-        raise ValueError("sha256 mismatch")
-    path = hashed_file_path(sha256)
-    if not (os.path.isfile(path) and os.path.getsize(path) == len(data)):
-        fd, temp_path = tempfile.mkstemp(prefix="sb-asm-", dir="/tmp")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(temp_path, path)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.remove(temp_path)
-            raise
-    register_hashed_file(sha256, len(data))
-    pin_hashed_file(sha256)
-    return sha256, len(data), path
-
-
 def assemble_parts_to_hashed(
     parts,
     *,
@@ -304,12 +285,27 @@ def hosted_file_fetch_url(file: dict | None) -> str | None:
 
 
 def _outside_file_link(file: dict) -> str | None:
-    url = file.get("external_url")
-    if not isinstance(url, str) or not url.startswith("https://"):
+    from helpers.message_blocks import get_safe_https_url
+
+    return get_safe_https_url(file.get("external_url"))
+
+
+def get_link_only_file_url(file: dict | None) -> str | None:
+    """Https permalink for a Slack file that has no download URL.
+
+    ``hidden_by_limit``, ``tombstone``, and ``file_access`` stay unreadable.
+    A hosted file or snippet without a URL is still a file that failed, not a link.
+    A canvas (``quip``) is the usual case.
+    """
+    if not isinstance(file, dict) or is_outside_file(file):
         return None
-    if any(char in url for char in (" ", "\t", "\n", "<", ">", "|")):
+    if file.get("mode") in _SKIP_FILE_MODES or file.get("mode") in {"hosted", "snippet", "email"}:
         return None
-    return url
+    if hosted_file_fetch_url(file):
+        return None
+    from helpers.message_blocks import get_safe_https_url
+
+    return get_safe_https_url(file.get("permalink"))
 
 
 def add_outside_file_links(
@@ -317,15 +313,23 @@ def add_outside_file_links(
     blocks: list | None,
     files: list | None,
 ) -> tuple[str | None, list | None]:
-    """Append https ``external_url`` links for outside files. Skip a link already in *text*."""
+    """Append links for files SyncBot does not download. Skip a link already in *text*.
+
+    An outside file links to its https ``external_url``. A Slack file with no
+    download URL and an https ``permalink`` (a canvas) links to that permalink.
+    """
     from urllib.parse import urlparse
 
-    from helpers.message_blocks import blocks_include_body
+    from helpers.message_blocks import append_link_lines
 
-    source = text or ""
     links: list[str] = []
     for item in files or []:
-        if not isinstance(item, dict) or not is_outside_file(item):
+        if not isinstance(item, dict):
+            continue
+        if not is_outside_file(item):
+            permalink = get_link_only_file_url(item)
+            if permalink:
+                links.append(permalink)
             continue
         link = _outside_file_link(item)
         if link is None:
@@ -333,22 +337,8 @@ def add_outside_file_links(
             host = urlparse(raw).hostname if isinstance(raw, str) and raw else None
             log_info("file_share_skipped", host=host, external_type=item.get("external_type"))
             continue
-        if link in source:
-            continue
         links.append(link)
-    if not links:
-        return text, blocks
-    extra = "\n".join(f"<{url}>" for url in links)
-    new_text = extra if not source.strip() else f"{source.rstrip()}\n{extra}"
-    new_blocks = list(blocks or [])
-    if blocks_include_body(new_blocks):
-        elements: list[dict] = []
-        for index, url in enumerate(links):
-            if index:
-                elements.append({"type": "text", "text": "\n"})
-            elements.append({"type": "link", "url": url})
-        new_blocks.append({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]})
-    return new_text, new_blocks
+    return append_link_lines(text, blocks, links)
 
 
 def drop_outside_files(body: dict) -> dict:
@@ -379,14 +369,15 @@ def event_has_downloadable_hosted_file(event: dict | None) -> bool:
     return any(hosted_file_fetch_url(item if isinstance(item, dict) else None) for item in event.get("files") or [])
 
 
-def download_slack_files(files: list[dict], client: WebClient, logger: Logger) -> list[dict]:
+def download_slack_files(files: list[dict], client: WebClient, logger: Logger, *, last_try: bool = True) -> list[dict]:
     """Download files from Slack into the hashed ``/tmp`` cache.
 
     Skips stubs that have no private URL (tombstones, access-restricted, and
     external files without ``url_private``). Prefers ``url_private_download``.
     Keeps Slack's original ``name`` so ``files_upload_v2`` can infer type from
     the extension. Reuses a warm-cache hit for the same Slack ``file_id`` when
-    the hashed file is still present.
+    the hashed file is still present. With *last_try* False, a failure is a
+    warning, because another token may read the file.
     """
     downloaded: list[dict] = []
     auth_headers = {"Authorization": f"Bearer {client.token}"}
@@ -430,13 +421,14 @@ def download_slack_files(files: list[dict], client: WebClient, logger: Logger) -
                 }
             )
         except Exception as e:
-            log_error(
+            log_failure = log_error if last_try else log_warning
+            log_failure(
                 "file_share_failed",
                 reason="download_failed",
                 file_id=f.get("id"),
                 error_type=type(e).__name__,
             )
-            log_error("download_slack_files", value=f.get("id"), error_type=type(e).__name__)
+            log_failure("download_slack_files", value=f.get("id"), error_type=type(e).__name__)
     return downloaded
 
 
@@ -452,6 +444,7 @@ def upload_files_to_slack(
     reply_broadcast: bool = False,
     after_upload: Callable | None = None,
     after_share_ts: Callable | None = None,
+    share: bool = True,
 ) -> tuple[dict | None, str | None]:
     """Upload one or more local files directly to a Slack channel.
 
@@ -509,8 +502,9 @@ def upload_files_to_slack(
 
         complete_kwargs: dict = {
             "files": [{"id": item["file_id"], "title": item["title"]} for item in prepared],
-            "channel_id": channel_id,
         }
+        if share:
+            complete_kwargs["channel_id"] = channel_id
         if blocks:
             complete_kwargs["blocks"] = json.dumps(blocks)
         elif initial_comment:
@@ -522,6 +516,8 @@ def upload_files_to_slack(
         if thread_ts:
             complete_kwargs["thread_ts"] = thread_ts
         res = slack_client.files_completeUploadExternal(**complete_kwargs)
+        if not share:
+            return res, None
 
         msg_ts = _extract_file_message_ts(slack_client, res, channel_id, thread_ts=thread_ts)
         if after_share_ts and msg_ts:
@@ -532,6 +528,33 @@ def upload_files_to_slack(
     except Exception as e:
         log_error("file_share_failed", reason="upload_failed", channel_id=channel_id, error=str(e))
         raise
+
+
+def get_ready_file_types(bot_token: str, file_ids: list[str]) -> dict[str, str]:
+    """Mimetype of each uploaded file, once Slack has processed it.
+
+    ``files.completeUploadExternal`` answers before Slack is done. Until then the
+    file's ``mimetype`` is blank, and Slack refuses a block that names the file
+    (``invalid slack file``). A file still blank at the time limit is left out.
+    """
+    client = WebClient(bot_token)
+    ready: dict[str, str] = {}
+    waiting = list(dict.fromkeys(file_ids))
+    deadline = _time.monotonic() + _FILE_READY_TIMEOUT_S
+    while waiting and _time.monotonic() < deadline:
+        _time.sleep(_FILE_READY_INTERVAL_S)
+        for file_id in list(waiting):
+            try:
+                mimetype = (client.files_info(file=file_id).get("file") or {}).get("mimetype")
+            except Exception as e:
+                log_debug("file_ready_check_failed", file_id=file_id, error=str(e))
+                continue
+            if mimetype:
+                ready[file_id] = str(mimetype)
+                waiting.remove(file_id)
+    if waiting:
+        log_warning("file_not_ready", file_ids=waiting, waited_s=_FILE_READY_TIMEOUT_S)
+    return ready
 
 
 def _broadcast_thread_file_share(client: WebClient, channel_id: str, message_ts: str) -> None:

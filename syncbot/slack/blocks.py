@@ -67,29 +67,3 @@ def button(
 def actions(*elements: orm.ButtonElement) -> orm.ActionsBlock:
     """Actions block containing one or more buttons."""
     return orm.ActionsBlock(elements=list(elements))
-
-
-def section_with_image(
-    label: str,
-    image_url: str | None,
-    alt_text: str = "icon",
-) -> orm.SectionBlock:
-    """Section block with an optional image accessory.
-
-    If *image_url* is falsy, returns a plain section block.
-    """
-    if image_url:
-        return orm.SectionBlock(
-            label=label,
-            element=orm.ImageAccessoryElement(image_url=image_url, alt_text=alt_text),
-        )
-    return orm.SectionBlock(label=label)
-
-
-def workspace_card(
-    label: str,
-    ws_info: dict,
-    ws_name: str,
-) -> orm.SectionBlock:
-    """Section block showing workspace info with an optional team icon."""
-    return section_with_image(label, ws_info.get("icon_url"), ws_name)

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## [Unreleased]
+
+### Changed
+
+- NOTICE: Database migration in this release; `user_action_echoes` is replaced by `pending_events`, and rows in flight are copied over
+- NOTICE: Upgrade connected instances together; an older one shows no quotes and can skip a forward that has no comment
+- A person with no display name is no longer shown by their real name
+
+### Fixed
+
+- A forwarded or linked message syncs as a quote with its author, date, content, and photos
+- App posts with attachments, and link previews, sync as they look in the source
+- A typed message keeps its headings, blank lines, and divider
+- A table stays a table on the copy
+- A canvas shared into a Channel syncs as its link
+- A link to a thread reply keeps its link text
+- A mention names the person who was tagged when the author also tags themself
+- A connected instance matches people who are tagged, or who react, by email
+- A message still syncs when a file on it cannot be copied
+- A copy that could not keep its formatting says so
+- When a message is not copied, or not copied all the way, SyncBot DMs the author once
+- A file that cannot be copied no longer sends three DMs or uploads three times
+- A refused copy pauses that Channel when SyncBot was removed or the Channel was archived
+- A reply, edit, delete, or reaction that arrives during a copy is applied once the copy lands
+
 
 ## [1.8.1] - 2026-11-27
 

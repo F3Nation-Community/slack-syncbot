@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -227,7 +227,7 @@ def test_inbound_rejects_unknown_source_team(real_db):
     assert resp.get("error") == "workspace_not_found"
 
 
-def test_inbound_follow_ups_wait_for_parent_post_meta(real_db):
+def test_inbound_replies_edits_and_reactions_wait_for_parent_post_meta(real_db):
     from federation.api import handle_message, handle_message_edit, handle_message_react
 
     peer = _seed_peer()
@@ -273,11 +273,11 @@ def test_inbound_follow_ups_wait_for_parent_post_meta(real_db):
     assert react[1]["error"] == "parent_missing"
 
 
-def test_inbound_follow_ups_apply_when_parent_post_meta_exists(real_db):
+def test_inbound_replies_edits_and_reactions_apply_when_parent_post_meta_exists(real_db):
     from db import DbManager, schemas
     from federation.api import handle_message, handle_message_edit, handle_message_react
+    from helpers.slack_ts import post_meta_ts
     from helpers.sync_apply import ApplyOutcome
-    from helpers.user_action_echo import post_meta_ts
 
     peer = _seed_peer()
     _sync, sc = _seed_inbound_channel(peer)
@@ -329,8 +329,8 @@ def test_inbound_follow_ups_apply_when_parent_post_meta_exists(real_db):
 
 def test_inbound_reply_uses_envelope_target_ts_without_parent_post_meta(real_db):
     from federation.api import handle_message
+    from helpers.slack_ts import post_meta_ts
     from helpers.sync_apply import ApplyOutcome
-    from helpers.user_action_echo import post_meta_ts
 
     peer = _seed_peer()
     _sync, sc = _seed_inbound_channel(peer)
@@ -1682,10 +1682,77 @@ def test_inbound_edit_and_delete_call_apply_target():
         assert apply.call_args.args[0]["action"] == ACTION_DELETE
 
 
+def _inbound_edit_patches(stack, **apply):
+    """An inbound edit or delete whose message has a copy here. Returns the ``apply_target`` mock."""
+    sync_channel = SimpleNamespace(id=9, channel_id="C1", subscribes=True)
+    for name, value in {
+        "_accept_inbound_workspace": True,
+        "_resolve_channel_for_federated": (sync_channel, SimpleNamespace(id=2)),
+        "_get_post_records": [SimpleNamespace(ts=1.0)],
+        "_source_stub_id": 99,
+    }.items():
+        stack.enter_context(patch(f"federation.api.{name}", return_value=value))
+    return stack.enter_context(patch("federation.api.apply_target", **apply))
+
+
+def test_inbound_edit_gets_its_files_from_disk():
+    from federation.api import handle_message_edit
+    from helpers.sync_apply import ApplyOutcome
+
+    ref = {"sha256": "ab" * 32, "size": 4, "name": "photo.png", "slack_file_id": "F0PHOTO123"}
+    body = {"kind": "message", "action": "edit", "post_id": "p1", "channel_id": "C1", "text": "see", "file_refs": [ref]}
+    with ExitStack() as stack:
+        apply = _inbound_edit_patches(stack, return_value=ApplyOutcome(applied=True))
+        stack.enter_context(patch("federation.files.materialize_file", return_value="/tmp/sb-file-photo"))
+        stack.enter_context(patch("federation.api.pin_hashed_file"))
+        status, resp = handle_message_edit(body, SimpleNamespace(id=7, instance_id="a" * 64))
+
+    assert (status, resp["ok"]) == (200, True)
+    refs = apply.call_args.args[0]["file_refs"]
+    assert (refs[0]["path"], refs[0]["slack_file_id"]) == ("/tmp/sb-file-photo", "F0PHOTO123")
+
+
+@pytest.mark.parametrize("action", ["edit", "delete"])
+def test_an_inbound_edit_or_delete_that_raises_answers_ok_false(action):
+    from federation import api as federation_api
+
+    handler = getattr(federation_api, f"handle_message_{action}")
+    body = {"kind": "message", "action": action, "post_id": "p1", "channel_id": "C1", "text": "edited"}
+    with ExitStack() as stack:
+        _inbound_edit_patches(stack, side_effect=RuntimeError("boom"))
+        status, resp = handler(body, SimpleNamespace(id=7, instance_id="a" * 64))
+
+    assert (status, resp["ok"], resp["error"]) == (200, False, "internal_error")
+
+
+def test_an_inbound_message_maps_everyone_with_an_email():
+    from federation.api import _prepare_inbound_envelope
+
+    envelope = {
+        "source_user_id": "U0ADA",
+        "source_workspace_id": 9,
+        "text": "hi <@U0LINUS> and <@U0GRACE>",
+        "people": [
+            {"user_id": "U0ADA", "name": "Ada", "email": "ada@example.com"},
+            {"user_id": "U0LINUS", "name": "Linus", "email": "linus@example.com"},
+            {"user_id": "U0GRACE", "name": "Grace", "email": None},
+        ],
+    }
+    with (
+        patch("federation.api.helpers.get_bot_token", return_value="xoxb-bot"),
+        patch("federation.api._ensure_federated_author_mapped", return_value="U_LOCAL") as mapped,
+        patch("federation.api._ingest_envelope_people"),
+        patch("federation.api._resolve_mentions_for_federated", side_effect=lambda text, *_a, **_k: text),
+    ):
+        _prepare_inbound_envelope(envelope, SimpleNamespace(id=2, team_id="T_TARGET"))
+
+    assert sorted(call.args[0] for call in mapped.call_args_list) == ["U0ADA", "U0LINUS"]
+
+
 def test_handle_message_idempotent_create_returns_existing_ts(real_db):
     from db import DbManager, schemas
     from federation.api import handle_message
-    from helpers.user_action_echo import post_meta_ts
+    from helpers.slack_ts import post_meta_ts
 
     peer = _seed_peer()
     _sync, sc = _seed_inbound_channel(peer)
@@ -2198,7 +2265,7 @@ def test_post_parts_413_after_unlimited_retries_advertised_cap(tmp_path):
 
 def _seed_shared_sync(peer):
     from db import DbManager, schemas
-    from helpers.user_action_echo import post_meta_ts
+    from helpers.slack_ts import post_meta_ts
 
     now = datetime.now(UTC).replace(tzinfo=None)
     sync = DbManager.create_record(
@@ -3311,3 +3378,27 @@ def test_teams_payload_carries_this_app_name(real_db, monkeypatch):
     ):
         payload = teams_allowlist_payload(peer["fed"].instance_id)
     assert payload["app_name"] == "SyncBot (Test)"
+
+
+def test_handle_message_answers_ok_false_or_a_reduced_copy(real_db):
+    from federation.api import handle_message
+    from helpers.sync_apply import ApplyOutcome
+
+    peer = _seed_peer()
+    _seed_inbound_channel(peer)
+    body = {"kind": "message", "action": "create", "post_id": "pid-9", "channel_id": "CLOCAL", "text": "hi"}
+    with (
+        patch("federation.api._prepare_inbound_envelope"),
+        patch("federation.api.apply_target", return_value=ApplyOutcome(error="channel_not_found")),
+    ):
+        status, resp = handle_message(dict(body), peer["fed"])
+    assert status == 200
+    assert resp["ok"] is False
+    assert resp["error"] == "channel_not_found"
+
+    with (
+        patch("federation.api._prepare_inbound_envelope"),
+        patch("federation.api.apply_target", return_value=ApplyOutcome(ts="7.000001", error="invalid_blocks")),
+    ):
+        status, resp = handle_message(dict(body, post_id="pid-10"), peer["fed"])
+    assert (status, resp["ok"], resp["ts"], resp["error"]) == (200, True, "7.000001", "invalid_blocks")

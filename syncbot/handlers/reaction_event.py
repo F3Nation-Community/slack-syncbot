@@ -6,7 +6,7 @@ from slack_sdk.web import WebClient
 
 import helpers
 from db.event_claims import run_claimed
-from logger import log_debug
+from logger import log_debug, log_info
 
 
 def _sync_reaction_records(body: dict, client: WebClient, reacted_records: list[tuple]) -> None:
@@ -23,7 +23,15 @@ def _sync_reaction_records(body: dict, client: WebClient, reacted_records: list[
         return
     post_meta, source_sync_channel, source_workspace = source_rows[0]
     user_name, user_profile_url = helpers.get_user_info(client, user_id) if user_id else (None, None)
-    people = [helpers.build_people_entry(user_id, name=user_name, avatar_url=user_profile_url)] if user_id else None
+    email = None
+    if user_id:
+        looked_up = helpers.parse_mentioned_users(f"<@{user_id}>", client)
+        email = looked_up[0].get("email") if looked_up else None
+    people = (
+        [helpers.build_people_entry(user_id, name=user_name, email=email, avatar_url=user_profile_url)]
+        if user_id
+        else None
+    )
     raw_event_ts = event.get("event_ts") or event.get("event_time")
     event_ts = helpers.slack_message_ts(raw_event_ts) if raw_event_ts else None
     envelope = helpers.build_envelope(
@@ -79,21 +87,45 @@ def handle_reaction(
 
     team_id = helpers.get_team_id_from_body(body)
 
-    def _sync_reaction() -> None:
-        if team_id and user_id and reaction and channel_id and msg_ts:
-            fingerprint = helpers.reaction_echo_fingerprint(channel_id, msg_ts, reaction)
-            if helpers.take_user_action_echo(str(team_id), user_id, event_type, fingerprint):
-                return
+    def _sync_reaction() -> bool | None:
+        # SyncBot's own reaction as a mapped person: the echo's kind is Slack's event type.
+        if helpers.take_pending_event(
+            event_type,
+            target_team_id=str(team_id) if team_id else None,
+            target_user_id=user_id,
+            target_channel_id=channel_id,
+            target_ts=msg_ts,
+            reaction=reaction,
+        ):
+            return
         if not helpers.has_channel_sync(channel_id):
             return
         if not helpers.origin_publishes_anywhere(channel_id):
             return
 
-        reacted_records = helpers.get_post_records(msg_ts)
+        reacted_records = helpers.get_post_records(msg_ts, channel_id=channel_id)
         if not reacted_records:
             log_debug("reaction_no_post_meta", msg_ts=msg_ts, channel_id=channel_id)
-            # Message PostMeta may still be in flight; do not complete the claim.
-            return False
+            if helpers.is_before_sync(channel_id, msg_ts):
+                log_info("reaction_skip", reason="before_sync", channel=channel_id, ts=msg_ts)
+                return
+            # The message's create may still be running: leave this reaction pending for it.
+            if not user_id:
+                return
+            reacted_records = helpers.leave_pending_event(
+                team_id,
+                channel_id,
+                action=helpers.ACTION_ADD if event_type == "reaction_added" else helpers.ACTION_REMOVE,
+                source_ts=msg_ts,
+                source_user_id=user_id,
+                reaction=reaction,
+                event_ts=event.get("event_ts") or event.get("event_time"),
+            )
+            if reacted_records is None:
+                # Nothing was kept: release the claim so a resend can try again.
+                return False
+            if not reacted_records:
+                return
         _sync_reaction_records(body, client, reacted_records)
 
     run_claimed(body, _sync_reaction)
