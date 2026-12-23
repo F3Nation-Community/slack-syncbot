@@ -392,13 +392,22 @@ class TestForwardHandler:
         if is_edit:
             event = {"type": "message", "subtype": "message_changed", "channel": event["channel"], "message": event}
         body["event"] = event
+        client = MagicMock()
+        client.files_info.side_effect = lambda file: {"file": _source_photo(file, "photo.jpg")}
         with ExitStack() as stack:
-            mocks = _handler_patches(stack, **{"handlers.message._build_file_context": ([], [])})
-            stack.enter_context(patch("handlers.message._download_forward_files", return_value=[]))
-            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+            mocks = _handler_patches(stack)
+            stack.enter_context(
+                patch(
+                    "handlers.message.helpers.download_slack_files",
+                    side_effect=lambda files, *_args, **_kwargs: [{"slack_file_id": item["id"]} for item in files],
+                )
+            )
+            respond_to_message_event(body, client, MagicMock(), {})
 
-        read = mocks["handlers.message._build_file_context"].call_args.kwargs["block_file_ids"]
-        assert read == (["F0PHOTO123"] if is_edit else ["F0MINE0001", "F0PHOTO123"])
+        files = mocks["edit"].call_args.args[4] if is_edit else mocks["new_post"].call_args.args[5]
+        expected = ["F0PHOTO123"] if is_edit else ["F0MINE0001", "F0PHOTO123"]
+        assert [item["slack_file_id"] for item in files] == expected
+        assert [call.kwargs["file"] for call in client.files_info.call_args_list] == expected
 
     def test_an_unreadable_preview_photo_on_an_edit_tells_the_author(self):
         body = _link_preview_body(f"see <{FORWARD_PERMALINK}>", subtype="message_changed")
@@ -440,38 +449,52 @@ class TestForwardHandler:
         # The one DM goes out after fan-out, from the post handler.
         mocks["notify"].assert_not_called()
 
-    def test_an_edit_reads_a_quote_photo_that_is_only_a_file_id(self):
-        client = MagicMock()
-        client.files_info.return_value = {"file": _source_photo("F0PHOTO123", "photo.png", "image/png")}
-        body = {"event": {"type": "message", "subtype": "message_changed", "message": {"files": []}}}
-        with patch("handlers.message.helpers.download_slack_files", return_value=["downloaded"]) as download:
-            _photo_blocks, files = _build_file_context(body, client, MagicMock(), block_file_ids=["F0PHOTO123"])
-
-        client.files_info.assert_called_once_with(file="F0PHOTO123")
-        assert [item["id"] for item in download.call_args.args[0]] == ["F0PHOTO123"]
-        assert files == ["downloaded"]
-
-    def test_a_forwards_photo_falls_back_to_the_forwarders_token(self):
+    @pytest.mark.parametrize("known_by", ["id", "url"])
+    def test_a_photo_the_bot_cannot_read_is_read_with_the_forwarders_token(self, tmp_path, caplog, known_by):
+        """The bot's failed read is not an error in the log, because the photo still reaches the copy."""
+        photo = _source_photo("F0PHOTO123", "photo.jpg")
         body = forwarded_app_post_body()
-        body["event"]["attachments"][0]["files"] = [_source_photo("F0PHOTO123", "photo.jpg")]
-        downloaded = [{"path": "/tmp/photo.jpg", "name": "photo.jpg", "slack_file_id": "F0PHOTO123"}]
-        with ExitStack() as stack:
-            mocks = _handler_patches(
-                stack,
-                **{
-                    "handlers.message._build_file_context": ([], []),
-                    "handlers.message.helpers.get_user_token": "xoxp-forwarder",
-                },
-            )
-            download = stack.enter_context(
-                patch("handlers.message.helpers.download_slack_files", side_effect=[[], downloaded])
-            )
-            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+        body["event"]["attachments"][0]["files"] = [photo] if known_by == "url" else []
+        body["event"]["attachments"][0]["blocks"] = [
+            {"type": "image", "slack_file": {"id": "F0PHOTO123"}, "alt_text": "photo"}
+        ]
+        bot, person = MagicMock(token="xoxb-bot"), MagicMock(token="xoxp-forwarder")
+        bot.files_info.side_effect = SlackApiError("refused", {"ok": False, "error": "file_not_found"})
+        person.files_info.return_value = {"file": photo}
 
-        assert download.call_count == 2
+        def fetch(_url, *, headers):
+            if headers != {"Authorization": "Bearer xoxp-forwarder"}:
+                raise PermissionError("not in the Channel")
+            return "ab" * 32, 5, str(tmp_path / "photo.jpg")
+
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack, **{"handlers.message.helpers.get_user_token": "xoxp-forwarder"})
+            web_client = stack.enter_context(patch("handlers.message.WebClient", return_value=person))
+            stack.enter_context(patch("helpers.files.lookup_slack_file_id", return_value=None))
+            stack.enter_context(patch("helpers.files.remember_slack_file_id"))
+            stack.enter_context(patch("helpers.files._download_and_hash", side_effect=fetch))
+            respond_to_message_event(body, bot, MagicMock(), {})
+
         mocks["handlers.message.helpers.get_user_token"].assert_called_once_with("T0WORKSPACEA", "U0ADA")
-        assert mocks["new_post"].call_args.args[5] == downloaded
+        web_client.assert_called_once_with(token="xoxp-forwarder")
         mocks["notify"].assert_not_called()
+        assert [item["slack_file_id"] for item in mocks["new_post"].call_args.args[5]] == ["F0PHOTO123"]
+        assert not mocks["new_post"].call_args.args[3].get("files_failed")
+        assert [record.message for record in caplog.records if record.levelname == "ERROR"] == []
+
+    def test_a_photo_nobody_can_read_is_an_error_in_the_log(self, caplog):
+        body = forwarded_app_post_body()
+        body["event"]["attachments"][0]["blocks"] = [
+            {"type": "image", "slack_file": {"id": "F0PHOTO123"}, "alt_text": "photo"}
+        ]
+        client = MagicMock()
+        client.files_info.side_effect = SlackApiError("refused", {"ok": False, "error": "file_not_found"})
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack, **{"handlers.message.helpers.get_user_token": None})
+            respond_to_message_event(body, client, MagicMock(), {})
+
+        assert mocks["new_post"].call_args.args[3]["files_failed"] is True
+        assert [record.message for record in caplog.records if record.levelname == "ERROR"] == ["file_share_failed"]
 
 
 class TestLinkPreviewWait:
@@ -1682,6 +1705,36 @@ class TestOwnFilesBesideAQuote:
 
 
 class TestQuoteFiles:
+    @pytest.mark.parametrize("outcome", ["copied", "left pending", "raises"])
+    def test_an_edit_releases_the_quote_photos_it_read(self, outcome):
+        """A pinned file is never evicted from the cache, so an edit must not leave one behind."""
+        from handlers.message import _handle_message_edit
+        from helpers import files
+
+        row = (
+            SimpleNamespace(post_id="P1", ts=1.0),
+            SimpleNamespace(id=1, channel_id="C1", publishes=True),
+            SimpleNamespace(id=1, team_id="T1"),
+        )
+        ctx = {"team_id": "T1", "channel_id": "C1", "ts": "1.0", "msg_text": "see"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(files, "_pinned", {"ab" * 32}))
+            stack.enter_context(
+                patch(
+                    "handlers.message._get_post_records_or_leave_pending",
+                    return_value=[] if outcome == "left pending" else [row],
+                )
+            )
+            stack.enter_context(patch("handlers.message.helpers.resolve_workspace_name", return_value="Workspace A"))
+            run = stack.enter_context(patch("handlers.message.helpers.run_sync_pipeline", return_value=[]))
+            run.side_effect = RuntimeError("boom") if outcome == "raises" else None
+            try:
+                _handle_message_edit(MagicMock(), MagicMock(), ctx, [], [{"path": files.hashed_file_path("ab" * 32)}])
+            except RuntimeError:
+                assert outcome == "raises"
+            assert run.called is (outcome != "left pending")
+            assert files._pinned == set()
+
     def test_the_peer_keeps_the_source_file_id(self):
         envelope = _envelope(
             file_refs=[

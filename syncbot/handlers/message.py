@@ -239,12 +239,6 @@ def _fold_event_attachments(event: dict, ctx: EventContext, client: WebClient | 
     ctx["attachments"] = helpers.build_attachments_for_sync(raw)
     _fill_share_card_authors(raw, ctx["attachments"], client)
     ctx["share_files"] = helpers.get_share_files(raw)
-    # Known only by id: ``_build_file_context`` reads each one with ``files.info``.
-    ctx["quote_file_ids"] = [item["id"] for item in ctx["share_files"] if set(item) == {"id"}]
-    # An edit writes the quote again, with its photos. The copy still has the message's own files.
-    is_edit = helpers.safe_get(event, "subtype") == "message_changed"
-    own_ids = [] if is_edit else ctx.get("block_file_ids") or []
-    ctx["block_file_ids"] = [*own_ids, *ctx["quote_file_ids"]]
 
 
 # Slack previews a pasted message link up to about 3 seconds after the message.
@@ -524,21 +518,30 @@ def _download_forward_files(
     team_id: str | None,
     user_id: str | None,
 ) -> list[dict]:
-    """Read forward files with the source bot token, then the forwarder's token."""
-    downloaded = helpers.download_slack_files(files, client, logger)
+    """Read a quote's photos with the source bot token, then the forwarder's token.
+
+    A photo known only by its id is read with ``files.info`` first. The bot's failed
+    read is a warning: the caller logs the error when a photo is still missing.
+    """
+
+    def read(photos: list[dict], reader: WebClient, *, last_try: bool) -> list[dict]:
+        found = [
+            photo
+            if helpers.hosted_file_fetch_url(photo)
+            else _get_file_info(reader, str(photo["id"]), last_try=last_try)
+            for photo in photos
+        ]
+        return helpers.download_slack_files([photo for photo in found if photo], reader, logger, last_try=last_try)
+
+    downloaded = read(files, client, last_try=False)
     have = {item.get("slack_file_id") for item in downloaded}
-    missing = [
-        item
-        for item in files
-        if isinstance(item, dict) and helpers.hosted_file_fetch_url(item) and str(item.get("id") or "") not in have
-    ]
+    missing = [item for item in files if str(item["id"]) not in have]
     if not missing or not team_id or not user_id:
         return downloaded
     token = helpers.get_user_token(team_id, user_id)
     if not token:
         return downloaded
-    downloaded.extend(helpers.download_slack_files(missing, WebClient(token=token), logger))
-    return downloaded
+    return [*downloaded, *read(missing, WebClient(token=token), last_try=True)]
 
 
 def _parse_event_fields(body: dict, client: WebClient) -> EventContext:
@@ -548,6 +551,27 @@ def _parse_event_fields(body: dict, client: WebClient) -> EventContext:
     after membership and publish checks.
     """
     return _enrich_event_fields_for_sync(body, client, _parse_event_fields_light(body))
+
+
+def _get_file_info(client: WebClient, file_id: str, *, last_try: bool = True) -> dict | None:
+    """A Slack file read with ``files.info``, or ``None`` when *client* cannot read it.
+
+    With *last_try* False, a failure is a warning, because another token may read it.
+    """
+    try:
+        info = client.files_info(file=file_id)
+    except Exception as exc:
+        from helpers.slack_api import slack_error_code
+
+        (log_error if last_try else log_warning)(
+            "file_share_failed",
+            reason="files_info_failed",
+            file_id=file_id,
+            error=slack_error_code(exc),
+        )
+        return None
+    file_obj = info.get("file") if isinstance(info, dict) or hasattr(info, "get") else None
+    return file_obj if isinstance(file_obj, dict) else None
 
 
 def _build_file_context(
@@ -576,28 +600,16 @@ def _build_file_context(
     direct_files: list[dict] = []
     is_edit = event_subtype in ("message_changed", "message_deleted")
 
-    hosted = list(files) if isinstance(files, list) and not is_edit else []
-    seen = {item.get("id") for item in hosted if isinstance(item, dict) and item.get("id")}
-    for file_id in block_file_ids or []:
-        if file_id in seen:
-            continue
-        try:
-            info = client.files_info(file=file_id)
-        except Exception as exc:
-            from helpers.slack_api import slack_error_code
-
-            log_error(
-                "file_share_failed",
-                reason="files_info_failed",
-                file_id=file_id,
-                error=slack_error_code(exc),
-            )
-            continue
-        file_obj = info.get("file") if isinstance(info, dict) or hasattr(info, "get") else None
-        if isinstance(file_obj, dict):
-            hosted.append(file_obj)
-            seen.add(file_id)
-    if hosted or (not is_edit and (files or block_file_ids)):
+    if not is_edit:
+        hosted = list(files) if isinstance(files, list) else []
+        seen = {item.get("id") for item in hosted if isinstance(item, dict) and item.get("id")}
+        for file_id in block_file_ids or []:
+            if file_id in seen:
+                continue
+            file_obj = _get_file_info(client, file_id)
+            if file_obj:
+                hosted.append(file_obj)
+                seen.add(file_id)
         direct_files = helpers.download_slack_files(hosted, client, logger)
 
     # Public GIF/image URLs (GIPHY, Slack GIF picker) stay on the message even
@@ -823,9 +835,11 @@ def _handle_message_edit(
     ts = ctx["ts"]
     post_records = _get_post_records_or_leave_pending(ctx, action=helpers.ACTION_EDIT, source_ts=ts)
     if not post_records:
+        helpers.cleanup_temp_files(None, direct_files)
         return False if post_records is None else None
     source_rows = helpers.get_publishing_post_records(post_records, channel_id)
     if not source_rows:
+        helpers.cleanup_temp_files(None, direct_files)
         return
     post_meta, source_sync_channel, workspace = source_rows[0]
     user_id = ctx.get("user_id")
@@ -848,13 +862,16 @@ def _handle_message_edit(
         source_ts=ts,
     )
     report: list = []
-    helpers.run_sync_pipeline(
-        envelope,
-        source_channel_id=channel_id,
-        source_client=client,
-        source_sync_channel=source_sync_channel,
-        report=report,
-    )
+    try:
+        helpers.run_sync_pipeline(
+            envelope,
+            source_channel_id=channel_id,
+            source_client=client,
+            source_sync_channel=source_sync_channel,
+            report=report,
+        )
+    finally:
+        helpers.cleanup_temp_files(None, direct_files)
     _notify_author(client, user_id, ctx, "edit", report)
 
 
@@ -1265,7 +1282,6 @@ def respond_to_message_event(
             photo_blocks, direct_files = [], []
 
         has_files = bool(photo_blocks or direct_files)
-        quote_ids = {str(file_id) for file_id in (ctx.get("quote_file_ids") or [])}
         own_ids = {
             str(item.get("id"))
             for item in (
@@ -1275,7 +1291,7 @@ def respond_to_message_event(
             )
             if isinstance(item, dict) and item.get("id")
         }
-        own_ids.update(str(file_id) for file_id in (ctx.get("block_file_ids") or []) if str(file_id) not in quote_ids)
+        own_ids.update(str(file_id) for file_id in ctx.get("block_file_ids") or [])
         own_downloads = sum(1 for item in direct_files if str(item.get("slack_file_id") or "") in own_ids)
         text_blank = not (ctx.get("msg_text") or "").strip()
         download_files = (

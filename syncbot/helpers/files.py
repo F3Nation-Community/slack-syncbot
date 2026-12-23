@@ -369,14 +369,15 @@ def event_has_downloadable_hosted_file(event: dict | None) -> bool:
     return any(hosted_file_fetch_url(item if isinstance(item, dict) else None) for item in event.get("files") or [])
 
 
-def download_slack_files(files: list[dict], client: WebClient, logger: Logger) -> list[dict]:
+def download_slack_files(files: list[dict], client: WebClient, logger: Logger, *, last_try: bool = True) -> list[dict]:
     """Download files from Slack into the hashed ``/tmp`` cache.
 
     Skips stubs that have no private URL (tombstones, access-restricted, and
     external files without ``url_private``). Prefers ``url_private_download``.
     Keeps Slack's original ``name`` so ``files_upload_v2`` can infer type from
     the extension. Reuses a warm-cache hit for the same Slack ``file_id`` when
-    the hashed file is still present.
+    the hashed file is still present. With *last_try* False, a failure is a
+    warning, because another token may read the file.
     """
     downloaded: list[dict] = []
     auth_headers = {"Authorization": f"Bearer {client.token}"}
@@ -420,13 +421,14 @@ def download_slack_files(files: list[dict], client: WebClient, logger: Logger) -
                 }
             )
         except Exception as e:
-            log_error(
+            log_failure = log_error if last_try else log_warning
+            log_failure(
                 "file_share_failed",
                 reason="download_failed",
                 file_id=f.get("id"),
                 error_type=type(e).__name__,
             )
-            log_error("download_slack_files", value=f.get("id"), error_type=type(e).__name__)
+            log_failure("download_slack_files", value=f.get("id"), error_type=type(e).__name__)
     return downloaded
 
 

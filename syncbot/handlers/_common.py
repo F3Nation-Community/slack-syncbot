@@ -29,7 +29,6 @@ class EventContext(TypedDict):
     block_file_ids: list[str]
     attachments: NotRequired[list[dict]]
     share_files: NotRequired[list[dict]]
-    quote_file_ids: NotRequired[list[str]]
     degraded: NotRequired[list[str]]
     files_failed: NotRequired[bool]
 
