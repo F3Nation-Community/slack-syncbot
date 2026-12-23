@@ -431,12 +431,20 @@ def _build_upload_attachment_blocks(attachments: list[dict]) -> list[dict]:
     return clamp_section_text_in_blocks(blocks)
 
 
-def _quote_attachment_words(attachments: list[dict], name_for_author, workspace_name: str | None) -> str:
-    """Author title plus the quoted words, taken before the card becomes a container."""
+def _quote_attachment_words(
+    attachments: list[dict], name_for_author, workspace_name: str | None, body_text: str | None
+) -> str:
+    """Source link, author title, and the quoted words, taken before the card becomes a container.
+
+    The link is left out when *body_text* already has it.
+    """
     parts: list[str] = []
     for attachment in attachments:
         if not is_share_card(attachment):
             continue
+        label = _get_message_link_label(attachment)
+        if label and not body_has_message_link(body_text, None, attachment.get("from_url")):
+            parts.append(f"<{attachment['from_url']}|{label}>")
         parts.append(share_card_display_name(attachment, name_for_author, workspace_name=workspace_name))
         words = text_from_attachments([attachment]).strip()
         if words:
@@ -676,7 +684,7 @@ def slack_write_create(
     )
 
     quote_photo_ids = _get_quote_photo_ids(adapted_attachments)
-    quote_words = _quote_attachment_words(adapted_attachments, _quote_name, workspace_name)
+    quote_words = _quote_attachment_words(adapted_attachments, _quote_name, workspace_name, adapted_text)
     other_words = text_from_attachments([item for item in adapted_attachments if not is_share_card(item)])
     author_has_body = blocks_include_body(target_blocks)
     had_quotes = any(is_share_card(item) for item in adapted_attachments)
@@ -717,10 +725,10 @@ def slack_write_create(
         # The file share is the message. Blocks and a comment together drop the blocks.
         # Bot customize sets the from line on every share, including file-only.
         if own_files:
-            share_blocks = list(blocks)
-            if post_attachments:
-                share_blocks = trim_target_blocks([*share_blocks, *_build_upload_attachment_blocks(post_attachments)])
-            share_blocks = _blocks_for_file_share(post_text, share_blocks) if share_blocks else None
+            share_blocks = None
+            if blocks or post_attachments:
+                body = _blocks_for_file_share(post_text, blocks) or []
+                share_blocks = trim_target_blocks([*body, *_build_upload_attachment_blocks(post_attachments)]) or None
             ts = _upload_target_files(
                 token=token,
                 channel_id=sync_channel.channel_id,
@@ -912,7 +920,7 @@ def slack_write_edit(
     )
 
     quote_photo_ids = _get_quote_photo_ids(adapted_attachments)
-    quote_words = _quote_attachment_words(adapted_attachments, _quote_name, workspace_name)
+    quote_words = _quote_attachment_words(adapted_attachments, _quote_name, workspace_name, adapted_text)
     other_words = text_from_attachments([item for item in adapted_attachments if not is_share_card(item)])
     author_has_body = blocks_include_body(target_blocks)
     had_quotes = any(is_share_card(item) for item in adapted_attachments)

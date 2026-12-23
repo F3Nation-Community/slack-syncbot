@@ -193,7 +193,7 @@ Every shape SyncBot has met in a synced Channel, and what the copy shows. Add a 
 | Table | A `table` block | The table. When Slack refuses it, the text |
 | Buttons, menus, and inputs | `actions`, `input`, or an interactive accessory | Dropped. They would be dead controls. The section text stays |
 | App-only or unlisted block types | A block type SyncBot does not list | Dropped. The text fallback carries the words |
-| Blocks or attachments Slack refuses on the target | `invalid_blocks`, `invalid_attachments`, and similar | The text, with the attachments' words and the copy note. The author gets the one DM |
+| Blocks or attachments Slack refuses on the target | `invalid_blocks`, `invalid_attachments`, and similar | The text, with a quote's source link, the attachments' words, and the copy note. The author gets the one DM |
 | A copy Slack or a peer refused | A Slack error code on the target, or a peer's `ok: false` | Nothing on that target. The author's DM names it with the code |
 | A target Channel SyncBot cannot post in | `not_in_channel`, `channel_not_found`, or `is_archived` from the bot | That row pauses, and its Workspace's managers are told once. Later messages skip it until it resumes |
 | A target Channel with a posting limit | `restricted_action` from the person's token, then from the bot | Nothing on that target, and the author's DM names it. The row stays active, so a copy from someone allowed to post still lands |

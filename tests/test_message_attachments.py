@@ -842,10 +842,21 @@ class TestPostingCards:
         assert ts == "9.0"
         retry = post.call_args_list[1].kwargs
         assert "attachments" not in retry
-        assert retry["msg_text"].startswith("please read\n")
+        link = f"<{FORWARD_PERMALINK}|Message in #general (Workspace A)>"
+        assert retry["msg_text"].startswith(f"please read\n{link}\nMessage\n")
         assert "Ada Lovelace" not in retry["msg_text"]
-        assert "Message" in retry["msg_text"]
         assert "All good." in retry["msg_text"]
+
+    def test_a_refused_card_does_not_repeat_a_link_already_in_the_message(self):
+        with ExitStack() as stack:
+            post = _write_patches(stack, [_refused(), {"ts": "9.0"}])
+            slack_write_create(
+                envelope=_envelope(text=f"see <{FORWARD_PERMALINK}>"),
+                sync_channel=_sync_channel(),
+                workspace=_workspace(),
+            )
+
+        assert post.call_args_list[1].kwargs["msg_text"].count(FORWARD_PERMALINK) == 1
 
     def test_edit_keeps_the_card_and_retries_as_text(self):
         meta = SimpleNamespace(ts="10.000000", posted_as_user_id=None)
@@ -872,6 +883,7 @@ class TestPostingCards:
             ) == (True, "invalid_attachments")
         retry = post.call_args_list[1].kwargs
         assert retry["attachments"] == []
+        assert retry["msg_text"].startswith(f"<{FORWARD_PERMALINK}|Message in #general (Workspace A)>\n")
         assert "All good." in retry["msg_text"]
 
     def test_a_forward_with_files_puts_the_card_on_the_upload(self):
@@ -903,6 +915,26 @@ class TestPostingCards:
         assert "Ada Lovelace" not in container["rich_text_title"]["elements"][0]["elements"][0]["text"]
         assert all(child.get("type") != "context" for child in container["child_blocks"])
         post.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("text", "expected"), [("hello", ["hello", "build passed"]), (" ", ["build passed"])], ids=["words", "no-words"]
+    )
+    def test_a_file_beside_an_attachment_keeps_the_authors_words(self, text, expected):
+        envelope = _envelope(
+            text=text,
+            attachments=[{"text": "build passed"}],
+            file_refs=[{"path": "/tmp/report.pdf", "name": "report.pdf"}],
+        )
+        with ExitStack() as stack:
+            _write_patches(stack, [])
+            upload = stack.enter_context(
+                patch("helpers.slack_write.upload_files_to_slack", return_value=({"ok": True}, "20.0"))
+            )
+            slack_write_create(envelope=envelope, sync_channel=_sync_channel(), workspace=_workspace())
+
+        assert [block["text"]["text"] for block in upload.call_args.kwargs["blocks"]] == expected
+        # Slack drops the blocks when a comment is sent with them.
+        assert upload.call_args.kwargs["initial_comment"] is None
 
     def test_an_app_card_tags_the_person_it_names(self):
         envelope = {
