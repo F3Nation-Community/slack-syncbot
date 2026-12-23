@@ -415,8 +415,9 @@ def _replay_pending_events(client: WebClient, logger: Logger, ctx: EventContext)
     delete, or thread reply is read again from the synced Channel and sent
     through ``respond_to_message_event``, so every gate and echo guard runs
     again: a message still there is an edit, a gone one a delete, and a reply a
-    new message. One read covers every edit and delete of this message. A
-    reaction runs through ``_sync_reaction_records`` with its own ``event_ts``.
+    new message. One read covers every edit and delete of this message, and a
+    failed one is tried again by the next. A reaction runs through
+    ``_sync_reaction_records`` with its own ``event_ts``.
     """
     team_id = ctx.get("team_id")
     channel_id = ctx.get("channel_id")
@@ -425,14 +426,17 @@ def _replay_pending_events(client: WebClient, logger: Logger, ctx: EventContext)
         return
     read: set = set()
     for pending in helpers.take_pending_events_to_replay(team_id=team_id, channel_id=channel_id, message_ts=ts):
-        if pending.action not in (helpers.ACTION_ADD, helpers.ACTION_REMOVE):
-            if (pending.source_ts, pending.source_thread_ts) in read:
-                continue
-            read.add((pending.source_ts, pending.source_thread_ts))
+        is_reaction = pending.action in (helpers.ACTION_ADD, helpers.ACTION_REMOVE)
+        address = (pending.source_ts, pending.source_thread_ts)
+        if not is_reaction and address in read:
+            continue
         try:
             _replay_pending_event(client, logger, ctx, pending)
         except Exception as exc:
             log_warning("pending_event_replay_failed", channel=channel_id, ts=ts, error=str(exc))
+            continue
+        if not is_reaction:
+            read.add(address)
 
 
 def _replay_pending_event(client: WebClient, logger: Logger, ctx: EventContext, pending: schemas.PendingEvent) -> None:

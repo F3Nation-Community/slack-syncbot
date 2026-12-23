@@ -156,13 +156,18 @@ def _pending(action, ts=MESSAGE_TS, *, thread_ts=None, event_ts=None, **columns)
 
 
 def _replay(rows, *, fetched=None, fetch_error=None):
+    """*fetch_error* is raised by every read, or by the first ones when it is a list."""
+    errors = iter(fetch_error if isinstance(fetch_error, list) else [])
+
+    def fetch_message(*_args, **_kwargs):
+        error = next(errors, None) if isinstance(fetch_error, list) else fetch_error
+        if error:
+            raise error
+        return fetched
+
     with (
         patch("handlers.message.helpers.take_pending_events_to_replay", return_value=rows),
-        patch(
-            "handlers.message.helpers.fetch_source_message",
-            side_effect=fetch_error,
-            return_value=fetched,
-        ) as fetch,
+        patch("handlers.message.helpers.fetch_source_message", side_effect=fetch_message) as fetch,
         patch("handlers.message.respond_to_message_event") as respond,
         patch("handlers.message.helpers.get_post_records", return_value=RECORDS),
         patch("handlers.reaction_event._sync_reaction_records") as reaction,
@@ -230,6 +235,17 @@ class TestReplay:
         respond, _fetch, _reaction = _replay([_pending("edit")], fetch_error=error)
 
         respond.assert_not_called()
+
+    def test_a_failed_read_is_tried_again_by_the_next_event_of_the_message(self):
+        error = SlackApiError("slow", {"ok": False, "error": "ratelimited"})
+        message = {"ts": MESSAGE_TS, "user": "U0ADA", "text": "see"}
+
+        respond, fetch, _reaction = _replay(
+            [_pending("edit"), _pending("edit"), _pending("edit")], fetched=message, fetch_error=[error]
+        )
+
+        assert fetch.call_count == 2
+        respond.assert_called_once()
 
 
 class TestReplayStillRunsTheGuards:

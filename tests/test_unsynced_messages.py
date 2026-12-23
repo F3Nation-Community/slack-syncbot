@@ -137,6 +137,15 @@ class TestPipelineReport:
         assert apply.call_count == 3
         assert report == [(general[0], general[1], "no_response", False)]
 
+    def test_only_the_last_try_decides_what_is_reported(self):
+        """An early rate limit is not the answer when a later try posted a file and got no ts back."""
+        general = (_row("C0GENERAL", row_id=1), _workspace(10, "Workspace B"))
+        limited = SlackApiError("later", {"ok": False, "error": "ratelimited"})
+
+        _result, report, _apply, _warn = _pipeline([general], [limited, ApplyOutcome(), ApplyOutcome()])
+
+        assert report == [(general[0], general[1], "no_response", False)]
+
     def test_a_gate_is_not_reported(self):
         paused = _row("C0PAUSED", row_id=1)
         paused.status = "paused"

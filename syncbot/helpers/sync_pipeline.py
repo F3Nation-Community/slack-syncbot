@@ -209,6 +209,7 @@ def run_sync_pipeline(
 
     def _local_landed(sync_channel, workspace, last_error: list[str]) -> Callable[[schemas.SyncChannel], bool]:
         def work(live: schemas.SyncChannel) -> bool:
+            last_error.clear()
             target_meta = post_records_by_channel.get(live.channel_id)
             thread_ts = parent_ts_by_channel.get(live.channel_id) if is_thread_create else None
             try:
