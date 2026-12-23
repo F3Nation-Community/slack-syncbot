@@ -19,10 +19,11 @@ Tables:
 * **processed_events** — Slack Events API ``event_id`` claims (at-least-once
   dedup). Ephemeral; not included in full-instance backup.
 * **pending_events** — Pending events: SyncBot's own user-token writes
-  (echoes), reaction order, file shares waiting for their ts, and replies,
-  edits, deletes, and reactions waiting for their message's PostMeta. The kind
-  says which. Slack addresses only, never content. Ephemeral (10 minutes, swept
-  on the scheduled pulse); not included in full-instance backup.
+  (echoes), reaction order, file shares waiting for their ts, replies,
+  edits, deletes, and reactions waiting for their message's PostMeta, and link
+  previews already in their copy. The kind says which. Slack addresses only,
+  never content. Ephemeral (10 minutes, swept on the scheduled pulse); not
+  included in full-instance backup.
 * **federation_file_parts** — In-flight federation file mailbox (~5 min TTL).
   Payload is Fernet-encrypted when ``DATA_ENCRYPTION_KEY`` is set. Omitted
   from backup and migration export.
