@@ -455,7 +455,9 @@ def ensure_mapped_target_user_id(
 
     Email only: unique target ``user_directory`` hit (case-insensitive), else one
     ``users.lookupByEmail``. Never crawls ``users.list`` or maps by name. On a
-    miss, persists a ``none`` stub so later posts skip Slack until TTL expires.
+    miss after an email try, persists a ``none`` stub so later posts skip Slack
+    until TTL expires. No email means no stub, so a later envelope that has one
+    can still map.
     """
     if not source_user_id or not source_workspace_id or not target_workspace_id:
         return None
@@ -475,15 +477,6 @@ def ensure_mapped_target_user_id(
         source_display = profile.get("display_name") if profile else None
         display = source_display.strip() if isinstance(source_display, str) and source_display.strip() else None
         if not email:
-            _persist_mapping_row(
-                source_user_id=source_user_id,
-                source_workspace_id=source_workspace_id,
-                target_workspace_id=target_workspace_id,
-                target_user_id=None,
-                method="none",
-                display_name=display,
-                existing=existing,
-            )
             return None
 
         target_hits = DbManager.find_records(

@@ -199,40 +199,53 @@ def _ingest_envelope_people(envelope: dict, stub_workspace_id: int | None) -> No
         uid = str(person.get("user_id") or "").strip()
         if not uid:
             continue
-        email = (person.get("email") or "").strip() or None
-        name = (person.get("name") or "").strip() or None
-        existing = DbManager.find_records(
-            schemas.UserDirectory,
-            [
-                schemas.UserDirectory.workspace_id == stub_workspace_id,
-                schemas.UserDirectory.slack_user_id == uid,
-            ],
-        )
-        if existing:
-            row = existing[0]
-            updates = {}
-            if email and email != row.email:
-                updates[schemas.UserDirectory.email] = email
-            if name and name != (row.display_name or row.real_name):
-                updates[schemas.UserDirectory.display_name] = name[:100]
-            if updates:
-                updates[schemas.UserDirectory.updated_at] = now
-                updates[schemas.UserDirectory.deleted_at] = None
-                DbManager.update_records(
-                    schemas.UserDirectory,
-                    [schemas.UserDirectory.id == row.id],
-                    updates,
-                )
-        else:
-            DbManager.create_record(
-                schemas.UserDirectory(
-                    workspace_id=stub_workspace_id,
-                    slack_user_id=uid,
-                    email=email,
-                    display_name=name[:100] if name else None,
-                    updated_at=now,
-                )
+        try:
+            _ingest_one_envelope_person(person, stub_workspace_id, now)
+        except Exception:
+            log_warning(
+                "federation_person_ingest_failed",
+                workspace_id=stub_workspace_id,
+                user_id=uid,
             )
+
+
+def _ingest_one_envelope_person(person: dict, stub_workspace_id: int, now: datetime) -> None:
+    """Store one envelope person on the source stub directory."""
+    uid = str(person.get("user_id") or "").strip()
+    email = (person.get("email") or "").strip() or None
+    name = (person.get("name") or "").strip() or None
+    existing = DbManager.find_records(
+        schemas.UserDirectory,
+        [
+            schemas.UserDirectory.workspace_id == stub_workspace_id,
+            schemas.UserDirectory.slack_user_id == uid,
+        ],
+    )
+    if existing:
+        row = existing[0]
+        updates = {}
+        if email and email != row.email:
+            updates[schemas.UserDirectory.email] = email
+        if name and name != (row.display_name or ""):
+            updates[schemas.UserDirectory.display_name] = name[:100]
+        if updates:
+            updates[schemas.UserDirectory.updated_at] = now
+            updates[schemas.UserDirectory.deleted_at] = None
+            DbManager.update_records(
+                schemas.UserDirectory,
+                [schemas.UserDirectory.id == row.id],
+                updates,
+            )
+    else:
+        DbManager.create_record(
+            schemas.UserDirectory(
+                workspace_id=stub_workspace_id,
+                slack_user_id=uid,
+                email=email,
+                display_name=name[:100] if name else None,
+                updated_at=now,
+            )
+        )
 
 
 def _inbound_image_blocks(images: list | None) -> list[dict]:
@@ -264,9 +277,9 @@ def _prepare_inbound_envelope(envelope: dict, workspace: schemas.Workspace) -> N
             envelope["images"] = _inbound_image_blocks(images)
         people = _people_by_user_id(envelope)
         source_user_id = envelope.get("source_user_id")
+        bot_token = helpers.get_bot_token(workspace)
+        ws_client = WebClient(token=bot_token) if bot_token else None
         if source_user_id and not envelope.get("mapped_user_id"):
-            bot_token = helpers.get_bot_token(workspace)
-            ws_client = WebClient(token=bot_token) if bot_token else None
             mapped = _ensure_federated_author_mapped(str(source_user_id), workspace.id, ws_client)
             if mapped:
                 envelope["mapped_user_id"] = mapped
@@ -275,6 +288,11 @@ def _prepare_inbound_envelope(envelope: dict, workspace: schemas.Workspace) -> N
                 envelope["user_name"] = person.get("name")
             if not envelope.get("user_avatar_url") and person.get("avatar_url"):
                 envelope["user_avatar_url"] = person.get("avatar_url")
+        for uid, person in people.items():
+            if uid == str(source_user_id or ""):
+                continue
+            if (person.get("email") or "").strip():
+                _ensure_federated_author_mapped(uid, workspace.id, ws_client)
         label = envelope.get("workspace_name") or "Remote"
         text = envelope.get("text")
         if isinstance(text, str) and text:
@@ -301,7 +319,7 @@ def _prepare_inbound_envelope(envelope: dict, workspace: schemas.Workspace) -> N
         if isinstance(attachments, list) and attachments:
             envelope["attachments"] = rewrite_attachments(attachments, rewrite_mrkdwn, rewrite_blocks)
     except Exception:
-        log_debug(
+        log_warning(
             "federation_inbound_prepare_failed",
             workspace_id=getattr(workspace, "id", None),
         )
@@ -1245,6 +1263,7 @@ def handle_message_edit(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict
             )
         except Exception:
             log_warning("federation_edit_failed", channel_id=channel_id, ts=slack_message_ts(post_meta.ts))
+            error = error or "internal_error"
             continue
         error = error or outcome.error
         if outcome.applied or not outcome.error:
@@ -1306,6 +1325,7 @@ def handle_message_delete(body: dict, fed_ws: schemas.Instance) -> tuple[int, di
             )
         except Exception:
             log_warning("federation_delete_failed", channel_id=channel_id, ts=slack_message_ts(post_meta.ts))
+            error = error or "internal_error"
             continue
         error = error or outcome.error
         if outcome.applied or not outcome.error:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1680,6 +1680,56 @@ def test_inbound_edit_and_delete_call_apply_target():
         assert resp["deleted"] == 1
         apply.assert_called_once()
         assert apply.call_args.args[0]["action"] == ACTION_DELETE
+
+
+def _inbound_edit_patches(stack, **apply):
+    """An inbound edit or delete whose message has a copy here. Returns the ``apply_target`` mock."""
+    sync_channel = SimpleNamespace(id=9, channel_id="C1", subscribes=True)
+    for name, value in {
+        "_accept_inbound_workspace": True,
+        "_resolve_channel_for_federated": (sync_channel, SimpleNamespace(id=2)),
+        "_get_post_records": [SimpleNamespace(ts=1.0)],
+        "_source_stub_id": 99,
+    }.items():
+        stack.enter_context(patch(f"federation.api.{name}", return_value=value))
+    return stack.enter_context(patch("federation.api.apply_target", **apply))
+
+
+@pytest.mark.parametrize("action", ["edit", "delete"])
+def test_an_inbound_edit_or_delete_that_raises_answers_ok_false(action):
+    from federation import api as federation_api
+
+    handler = getattr(federation_api, f"handle_message_{action}")
+    body = {"kind": "message", "action": action, "post_id": "p1", "channel_id": "C1", "text": "edited"}
+    with ExitStack() as stack:
+        _inbound_edit_patches(stack, side_effect=RuntimeError("boom"))
+        status, resp = handler(body, SimpleNamespace(id=7, instance_id="a" * 64))
+
+    assert (status, resp["ok"], resp["error"]) == (200, False, "internal_error")
+
+
+def test_an_inbound_message_maps_everyone_with_an_email():
+    from federation.api import _prepare_inbound_envelope
+
+    envelope = {
+        "source_user_id": "U0ADA",
+        "source_workspace_id": 9,
+        "text": "hi <@U0LINUS> and <@U0GRACE>",
+        "people": [
+            {"user_id": "U0ADA", "name": "Ada", "email": "ada@example.com"},
+            {"user_id": "U0LINUS", "name": "Linus", "email": "linus@example.com"},
+            {"user_id": "U0GRACE", "name": "Grace", "email": None},
+        ],
+    }
+    with (
+        patch("federation.api.helpers.get_bot_token", return_value="xoxb-bot"),
+        patch("federation.api._ensure_federated_author_mapped", return_value="U_LOCAL") as mapped,
+        patch("federation.api._ingest_envelope_people"),
+        patch("federation.api._resolve_mentions_for_federated", side_effect=lambda text, *_a, **_k: text),
+    ):
+        _prepare_inbound_envelope(envelope, SimpleNamespace(id=2, team_id="T_TARGET"))
+
+    assert sorted(call.args[0] for call in mapped.call_args_list) == ["U0ADA", "U0LINUS"]
 
 
 def test_handle_message_idempotent_create_returns_existing_ts(real_db):

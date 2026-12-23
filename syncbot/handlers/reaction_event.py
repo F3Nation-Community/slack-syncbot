@@ -23,7 +23,15 @@ def _sync_reaction_records(body: dict, client: WebClient, reacted_records: list[
         return
     post_meta, source_sync_channel, source_workspace = source_rows[0]
     user_name, user_profile_url = helpers.get_user_info(client, user_id) if user_id else (None, None)
-    people = [helpers.build_people_entry(user_id, name=user_name, avatar_url=user_profile_url)] if user_id else None
+    email = None
+    if user_id:
+        looked_up = helpers.parse_mentioned_users(f"<@{user_id}>", client)
+        email = looked_up[0].get("email") if looked_up else None
+    people = (
+        [helpers.build_people_entry(user_id, name=user_name, email=email, avatar_url=user_profile_url)]
+        if user_id
+        else None
+    )
     raw_event_ts = event.get("event_ts") or event.get("event_time")
     event_ts = helpers.slack_message_ts(raw_event_ts) if raw_event_ts else None
     envelope = helpers.build_envelope(

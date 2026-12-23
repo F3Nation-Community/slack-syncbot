@@ -149,6 +149,34 @@ class TestSkipOrigin:
         assert pipeline.call_args.args[0]["post_id"] == "p1"
 
 
+class TestReactionEnvelope:
+    def test_it_carries_the_email_of_the_person_who_reacted(self):
+        """A connected instance maps them by it, even when a reaction is the first thing they do."""
+        from handlers.reaction_event import _sync_reaction_records
+
+        record = (SimpleNamespace(post_id="P1"), SimpleNamespace(id=3), SimpleNamespace(id=1))
+        event = {
+            "type": "reaction_added",
+            "reaction": "thumbsup",
+            "user": "U0ADA",
+            "item": {"channel": "C1", "ts": "1.0"},
+            "event_ts": "1.1",
+        }
+        with (
+            patch("handlers.reaction_event.helpers.get_publishing_post_records", return_value=[record]),
+            patch("handlers.reaction_event.helpers.get_user_info", return_value=("Ada", None)),
+            patch(
+                "handlers.reaction_event.helpers.parse_mentioned_users",
+                return_value=[{"user_id": "U0ADA", "email": "ada@example.com"}],
+            ),
+            patch("handlers.reaction_event.helpers.resolve_workspace_name", return_value="Workspace A"),
+            patch("handlers.reaction_event.helpers.run_sync_pipeline") as run,
+        ):
+            _sync_reaction_records({"team_id": "T1", "event": event}, MagicMock(), [record])
+
+        assert run.call_args.args[0]["people"][0]["email"] == "ada@example.com"
+
+
 class TestHandleReactionClaim:
     def test_empty_post_records_leaves_it_pending_for_the_create(self):
         from handlers.reaction_event import handle_reaction

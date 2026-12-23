@@ -543,6 +543,17 @@ class TestEnsureMappedTargetUserId:
             uid = ensure_mapped_target_user_id("U_SRC", 1, 2, target_client=MagicMock())
         assert uid is None
 
+    def test_a_person_with_no_email_gets_no_row(self):
+        profile = {"email": "", "display_name": "Ada", "real_name": "Ada Lovelace"}
+        with (
+            patch("helpers.user_map._mapping_row_for_pair", return_value=None),
+            patch("helpers.user_map._source_profile_from_directory", return_value=profile),
+            patch("helpers.user_map._persist_mapping_row") as persist,
+        ):
+            uid = ensure_mapped_target_user_id("U_SRC", 1, 2, target_client=MagicMock())
+        assert uid is None
+        persist.assert_not_called()
+
     def test_a_cleared_display_name_clears_the_mapping_rows(self):
         from helpers.user_map import _upsert_single_user_to_directory
 
