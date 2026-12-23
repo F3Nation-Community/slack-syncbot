@@ -38,6 +38,7 @@ _SLACK_MAX_BLOCKS = 50
 # Input fields of an image block. Slack's events also carry output-only sizes and flags.
 _IMAGE_BLOCK_KEYS = ("type", "image_url", "slack_file", "alt_text", "title")
 _SLACK_MAX_SECTION_TEXT = 3000
+_SLACK_MAX_HEADER_TEXT = 150
 _SKIP_BLOCK_TYPES = frozenset(
     {
         "actions",
@@ -148,6 +149,9 @@ def build_content_blocks_for_sync(blocks: list[dict] | None) -> list[dict]:
             if not elements:
                 continue
             block["elements"] = elements
+        if btype == "rich_text":
+            out.extend(_split_rich_text_for_post(block))
+            continue
         out.append(block)
     if len(out) > _SLACK_MAX_BLOCKS:
         log_warning("content_blocks_trimmed", original=len(out), kept=_SLACK_MAX_BLOCKS)
@@ -217,6 +221,9 @@ def text_from_blocks(blocks: list[dict] | None) -> str:
     parts: list[str] = []
     for block in blocks or []:
         if not isinstance(block, dict):
+            continue
+        if block.get("type") == "divider":
+            parts.append("")
             continue
         chunk = _block_to_text(block)
         if chunk.strip():
@@ -364,8 +371,20 @@ def _rich_text_elements_to_str(elements: list) -> str:
             parts.append(f"<{url}|{label}>" if label and label != url else url)
         elif etype == "broadcast":
             parts.append(f"<!{el.get('range') or 'channel'}>")
-        elif etype in {"rich_text_section", "rich_text_quote", "rich_text_preformatted"}:
-            parts.append(_rich_text_elements_to_str(el.get("elements") or []))
+        elif etype in {"rich_text_section", "rich_text_quote", "rich_text_preformatted", "rich_text_header"}:
+            words = _rich_text_elements_to_str(el.get("elements") or [])
+            if etype == "rich_text_header":
+                if parts and not parts[-1].endswith("\n"):
+                    parts.append("\n")
+                parts.append(words)
+                if words and not words.endswith("\n"):
+                    parts.append("\n")
+            else:
+                parts.append(words)
+        elif etype == "rich_text_divider":
+            if parts and not parts[-1].endswith("\n"):
+                parts.append("\n")
+            parts.append("\n")
         elif etype == "rich_text_list":
             items = el.get("elements") or []
             for item in items:
@@ -479,7 +498,7 @@ def _rewrite_node(
         out_list: list = []
         for item in node:
             rewritten_item = _rewrite_node(item, rewrite_mrkdwn, map_user_id, unmapped_user_label)
-            if isinstance(rewritten_item, list):
+            if isinstance(rewritten_item, list) and not isinstance(item, list):
                 out_list.extend(rewritten_item)
             else:
                 out_list.append(rewritten_item)
@@ -612,6 +631,70 @@ def _neutralize_block_broadcasts(node: object) -> object:
             out[key] = _neutralize_broadcasts(val)
         else:
             out[key] = _neutralize_block_broadcasts(val)
+    return out
+
+
+def _plain_text_from_rich_elements(elements: list) -> str:
+    """Heading words as plain text, including emoji."""
+    return _rich_text_elements_to_str(elements).strip()
+
+
+def _header_block_from_rich_header(element: dict) -> dict | None:
+    """A composer heading as a header block Slack will post."""
+    text = _plain_text_from_rich_elements(element.get("elements") or [])
+    if not text:
+        fallback = element.get("fallback")
+        if isinstance(fallback, dict):
+            text = _plain_text_from_rich_elements(fallback.get("elements") or [])
+    if not text:
+        return None
+    if len(text) > _SLACK_MAX_HEADER_TEXT:
+        text = text[: _SLACK_MAX_HEADER_TEXT - 1] + "…"
+    block: dict = {"type": "header", "text": {"type": "plain_text", "text": text}}
+    level = element.get("level")
+    if level in {1, 2, 3, 4}:
+        block["level"] = level
+    return block
+
+
+def _split_rich_text_for_post(block: dict) -> list[dict]:
+    """Turn composer headings and dividers into blocks Slack accepts on a post.
+
+    A typed message stores those as ``rich_text_header`` and ``rich_text_divider``.
+    ``chat.postMessage`` refuses that rich text, so each heading becomes a
+    ``header`` block and each divider becomes a ``divider`` block. The runs
+    around them stay ``rich_text``, including blank lines.
+    """
+    elements = [element for element in (block.get("elements") or []) if isinstance(element, dict)]
+    if not any(element.get("type") in {"rich_text_header", "rich_text_divider"} for element in elements):
+        return [block]
+    out: list[dict] = []
+    run: list[dict] = []
+
+    def flush() -> None:
+        nonlocal run
+        if not run:
+            return
+        piece = {key: value for key, value in block.items() if key != "elements"}
+        piece["type"] = "rich_text"
+        piece["elements"] = run
+        out.append(piece)
+        run = []
+
+    for element in elements:
+        etype = element.get("type")
+        if etype == "rich_text_header":
+            flush()
+            header = _header_block_from_rich_header(element)
+            if header:
+                out.append(header)
+            continue
+        if etype == "rich_text_divider":
+            flush()
+            out.append({"type": "divider"})
+            continue
+        run.append(element)
+    flush()
     return out
 
 

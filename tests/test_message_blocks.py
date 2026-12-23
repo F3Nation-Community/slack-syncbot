@@ -61,6 +61,66 @@ class TestChooseMessageText:
 
 
 class TestContentBlocksForSync:
+    def test_composer_headings_and_a_divider_become_blocks_slack_will_post(self):
+        blocks = build_content_blocks_for_sync(
+            [
+                {
+                    "type": "rich_text",
+                    "elements": [
+                        {
+                            "type": "rich_text_section",
+                            "elements": [
+                                {"type": "text", "text": "This is Underline", "style": {"underline": True}},
+                                {"type": "text", "text": "\n\n"},
+                            ],
+                        },
+                        {
+                            "type": "rich_text_header",
+                            "level": 1,
+                            "elements": [{"type": "text", "text": "Big Heading"}],
+                            "fallback": {
+                                "type": "rich_text_section",
+                                "elements": [{"type": "text", "text": "Big Heading", "style": {"bold": True}}],
+                            },
+                        },
+                        {"type": "rich_text_section", "elements": [{"type": "text", "text": "\n"}]},
+                        {
+                            "type": "rich_text_header",
+                            "level": 2,
+                            "elements": [{"type": "text", "text": "Medium Heading"}],
+                        },
+                        {
+                            "type": "rich_text_section",
+                            "elements": [{"type": "text", "text": "This is above the divider\n"}],
+                        },
+                        {"type": "rich_text_divider", "fallback": None},
+                        {
+                            "type": "rich_text_section",
+                            "elements": [{"type": "text", "text": "This is below the divider"}],
+                        },
+                    ],
+                }
+            ]
+        )
+        assert [block["type"] for block in blocks] == [
+            "rich_text",
+            "header",
+            "rich_text",
+            "header",
+            "rich_text",
+            "divider",
+            "rich_text",
+        ]
+        assert blocks[1] == {"type": "header", "text": {"type": "plain_text", "text": "Big Heading"}, "level": 1}
+        assert blocks[3]["level"] == 2
+        assert blocks[0]["elements"][0]["elements"][0]["style"] == {"underline": True}
+        assert blocks[2]["elements"][0]["elements"][0]["text"] == "\n"
+        flat = text_from_blocks(blocks)
+        assert "Big Heading" in flat
+        assert "This is above the divider" in flat
+        assert "This is below the divider" in flat
+        assert "\n\n" in flat
+
     def test_drops_actions_and_block_ids(self):
         blocks = build_content_blocks_for_sync(_app_post_blocks())
         assert all(b.get("type") != "actions" for b in blocks)
@@ -137,6 +197,16 @@ class TestContentBlocksForSync:
         assert len(blocks) == 1
         assert blocks[0]["type"] == "table"
         assert "block_id" not in blocks[0]
+
+    def test_a_rewritten_table_keeps_its_rows(self):
+        from helpers.message_blocks import rewrite_content_blocks
+
+        table = {
+            "type": "table",
+            "rows": [[{"type": "raw_text", "text": "Ada"}], [{"type": "raw_text", "text": "Linus"}]],
+        }
+
+        assert rewrite_content_blocks([table], lambda value: value, lambda uid: uid, lambda uid: uid) == [table]
 
     def test_video_link_prefers_its_title_url(self):
         blocks = build_content_blocks_for_sync(
