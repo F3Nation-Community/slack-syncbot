@@ -220,7 +220,7 @@ def get_database_backend() -> str:
 
 
 # Keep in lockstep with [tool.poetry] version. python-semantic-release updates both.
-__version__ = "1.8.1"
+__version__ = "1.8.2"
 
 
 def app_version() -> str:
