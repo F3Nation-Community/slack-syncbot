@@ -12,6 +12,7 @@ import helpers
 from db import DbManager, schemas
 from db.event_claims import run_claimed
 from handlers._common import EventContext
+from helpers.slack_ts import post_meta_ts
 from helpers.sync_lifecycle import leave_channel_without_sync
 from logger import emit_metric, log_debug, log_error, log_info, log_warning
 from slack import orm
@@ -265,7 +266,9 @@ def _add_link_previews(body: dict, client: WebClient, ctx: EventContext) -> dict
             break
         attachments = helpers.get_event_attachments(message) or attachments
         missing = helpers.is_missing_link_preview(attachments, text, blocks)
-        if missing and (message is None or time.time() + _PREVIEW_INTERVAL_S > float(ctx["ts"]) + _PREVIEW_WAIT_S):
+        if missing and (
+            message is None or time.time() + _PREVIEW_INTERVAL_S > post_meta_ts(ctx["ts"]) + _PREVIEW_WAIT_S
+        ):
             log_info("link_preview_not_ready", channel=ctx["channel_id"], ts=ctx["ts"])
             break
         if missing:
