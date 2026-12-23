@@ -848,7 +848,7 @@ class TestGroupSectionButtons:
         blocks: list = []
         owners = active_owners if active_owners is not None else (members[:1] if is_owner else [])
         with (
-            patch("builders.home._get_group_members", return_value=members),
+            patch("helpers.get_active_members", return_value=members),
             patch("builders.home.helpers.is_workspace_owner", return_value=is_owner),
             patch("builders.home.helpers.get_active_owners", return_value=owners),
             patch("builders.home.helpers.can_disband", return_value=(can_disband, "")),
@@ -910,7 +910,7 @@ class TestGroupSectionButtons:
         workspace = SimpleNamespace(id=10, team_id="T1")
         blocks: list = []
         with (
-            patch("builders.home._get_group_members", return_value=[me, other]),
+            patch("helpers.get_active_members", return_value=[me, other]),
             patch("builders.home.helpers.is_workspace_owner", return_value=True),
             patch("builders.home.helpers.get_active_owners", return_value=[me, SimpleNamespace(id=9)]),
             patch("builders.home.helpers.can_disband", return_value=(False, "co_owner_exists")),

@@ -520,7 +520,7 @@ def test_every_db_call_joins_an_open_transaction(real_db):
         DbManager.update_record(schemas.Workspace, workspace.team_id, {schemas.Workspace.workspace_name: "Changed"})
         assert DbManager.get_record(schemas.Workspace, workspace.team_id).workspace_name == "Changed"
         assert DbManager.count_records(schemas.Workspace, [schemas.Workspace.id == workspace.id]) == 1
-        DbManager.delete_record(schemas.InstanceSetting, "joined")
+        DbManager.delete_records(schemas.InstanceSetting, [schemas.InstanceSetting.key == "joined"])
         DbManager.merge_record(schemas.InstanceSetting(key="merged", value="1"))
         raise RuntimeError("boom")
     assert DbManager.get_record(schemas.Workspace, workspace.team_id).workspace_name == "Workspace A"

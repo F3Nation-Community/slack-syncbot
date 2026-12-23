@@ -8,7 +8,7 @@ from slack_sdk.web import WebClient
 
 import builders
 import helpers
-from builders._common import _get_group_members, _get_groups_for_workspace
+from builders._common import _get_groups_for_workspace
 from builders.user_mapping import (
     seed_mappings_for_workspace,
     update_user_mapping_modal,
@@ -98,7 +98,7 @@ def _user_profile_changed(
     my_groups = _get_groups_for_workspace(workspace_record.id)
     notified_ws: set[int] = set()
     for group, _ in my_groups:
-        members = _get_group_members(group.id)
+        members = helpers.get_active_members(group.id)
         for member in members:
             if (
                 member.workspace_id

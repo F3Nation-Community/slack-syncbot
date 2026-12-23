@@ -148,11 +148,6 @@ def get_allowed_local_workspace_ids(instance_id: str) -> set[int]:
     return ws_ids
 
 
-# Routing uses stub workspaces (``Workspace.instance_id``) via
-# ``helpers.workspace_kind.peer_for_workspace`` — there is no
-# ``get_federated_workspace_for_sync`` anymore.
-
-
 def is_request_for_team(context: dict | None, team_id: str | None) -> bool:
     """True when this request was authorized for *team_id*.
 
@@ -640,18 +635,6 @@ def get_groups_for_workspace(workspace_id: int) -> list[schemas.WorkspaceGroup]:
     return DbManager.find_records(
         schemas.WorkspaceGroup,
         [schemas.WorkspaceGroup.id.in_(group_ids), schemas.WorkspaceGroup.status == "active"],
-    )
-
-
-def get_group_members(group_id: int) -> list[schemas.WorkspaceGroupMember]:
-    """Return all active members of a group."""
-    return DbManager.find_records(
-        schemas.WorkspaceGroupMember,
-        [
-            schemas.WorkspaceGroupMember.group_id == group_id,
-            schemas.WorkspaceGroupMember.status == "active",
-            schemas.WorkspaceGroupMember.deleted_at.is_(None),
-        ],
     )
 
 

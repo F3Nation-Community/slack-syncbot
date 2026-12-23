@@ -615,33 +615,6 @@ class ActionsBlock(BaseBlock):
 class BlockView:
     blocks: list[BaseBlock]
 
-    def delete_block(self, action: str):
-        self.blocks = [b for b in self.blocks if b.action != action]
-
-    def add_block(self, block: BaseBlock):
-        self.blocks.append(block)
-
-    def set_initial_values(self, values: dict):
-        for block in self.blocks:
-            if block.action in values:
-                block.element.initial_value = values[block.action]
-
-    def set_options(self, options: dict[str, list[SelectorOption]]):
-        for block in self.blocks:
-            if block.action in options:
-                block.element.options = options[block.action]
-
-    def set_conversations_include_private(self, include_private: bool):
-        """Apply the private-channel policy to every conversations picker in this view.
-
-        Call this at render time from ``allow_private_channels(team_id)``. The
-        filter is advisory; callers still validate the selected channel on submit.
-        """
-        for block in self.blocks:
-            element = getattr(block, "element", None)
-            if isinstance(element, ConversationsSelectElement):
-                element.include_private = include_private
-
     def as_form_field(self) -> list[dict]:
         return [b.as_form_field() for b in self.blocks]
 
@@ -682,14 +655,6 @@ class BlockView:
             close_button_text=close_button_text,
             notify_on_close=notify_on_close,
             external_id=build_modal_external_id(team_id, trigger_id),
-        )
-
-    def publish_home_tab(self, client: Any, user_id: str):
-        """Publish a Home tab view for the given user."""
-        blocks = self.as_form_field()
-        client.views_publish(
-            user_id=user_id,
-            view={"type": "home", "blocks": blocks},
         )
 
     def update_modal(

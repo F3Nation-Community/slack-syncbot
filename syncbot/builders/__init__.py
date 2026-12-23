@@ -6,7 +6,6 @@ Re-exports every public symbol so that ``import builders`` /
 
 from builders._common import (
     _format_channel_ref,
-    _get_group_members,
     _get_groups_for_workspace,
     _get_workspace_info,
 )
@@ -33,7 +32,6 @@ __all__ = [
     "_build_inline_channel_sync",
     "home_tab_hash_key",
     "_format_channel_ref",
-    "_get_group_members",
     "_get_groups_for_workspace",
     "_get_workspace_info",
     "_home_tab_content_hash",

@@ -625,11 +625,6 @@ def _resolve_channel_for_federated(
     return None
 
 
-def _get_local_workspace_ids(fed_ws: schemas.Instance) -> set[int]:
-    """Return local workspace IDs allowed for *fed_ws* (allowlist, else shared groups)."""
-    return get_allowed_local_workspace_ids(fed_ws.instance_id)
-
-
 def _stub_workspace_for_peer(fed_ws: schemas.Instance, team_id: str | None = None) -> schemas.Workspace | None:
     """Return a stub Workspace for *fed_ws*, optionally matching *team_id*."""
     filters = [
@@ -795,7 +790,7 @@ def _workspace_for_replicated_team(
 
     ws = DbManager.get_record(schemas.Workspace, id=team_id)
     if ws and is_local_workspace(ws):
-        if ws.id not in _get_local_workspace_ids(fed_ws):
+        if ws.id not in get_allowed_local_workspace_ids(fed_ws.instance_id):
             return None
         return ws
     if ws and is_stub_workspace(ws):
@@ -1483,7 +1478,7 @@ def handle_users(body: dict, fed_ws: schemas.Instance) -> tuple[int, dict]:
             count=len(remote_users),
         )
 
-    allowed_ws_ids = _get_local_workspace_ids(fed_ws)
+    allowed_ws_ids = get_allowed_local_workspace_ids(fed_ws.instance_id)
 
     local_users = []
     for ws_id in allowed_ws_ids:

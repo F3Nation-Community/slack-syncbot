@@ -180,7 +180,6 @@ from helpers.user_map import (
 from helpers.workspace import (
     consider_migration_release,
     get_bot_token,
-    get_group_members,
     get_groups_for_workspace,
     get_workspace_by_id,
     get_workspace_record,
@@ -270,7 +269,6 @@ __all__ = [
     "is_local_workspace",
     "is_self_instance",
     "is_stub_workspace",
-    "get_group_members",
     "get_groups_for_workspace",
     "format_unmapped_author_label",
     "get_oauth_flow",

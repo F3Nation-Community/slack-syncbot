@@ -10,7 +10,6 @@ import constants
 import helpers
 from builders._common import (
     _deny_unauthorized,
-    _get_group_members,
     _get_groups_for_workspace,
 )
 from db import DbManager
@@ -42,11 +41,11 @@ def _workspace_label(ws: Workspace) -> str:
 
 def _linked_workspace_ids(workspace_id: int, group_id: int | None) -> set[int]:
     if group_id:
-        members = _get_group_members(group_id)
+        members = helpers.get_active_members(group_id)
         return {m.workspace_id for m in members if m.workspace_id and m.workspace_id != workspace_id}
     linked: set[int] = set()
     for g, _ in _get_groups_for_workspace(workspace_id):
-        for m in _get_group_members(g.id):
+        for m in helpers.get_active_members(g.id):
             if m.workspace_id and m.workspace_id != workspace_id:
                 linked.add(m.workspace_id)
     return linked
