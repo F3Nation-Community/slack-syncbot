@@ -431,16 +431,20 @@ def _resolve_mentions_for_federated(
         if mapping and mapping.target_user_id and method != "none":
             rep = f"<@{mapping.target_user_id}>"
         elif mapping and mapping.source_display_name:
-            rep = helpers.format_unmapped_author_label(mapping.source_display_name, remote_workspace_label)
+            rep = helpers.code_ticked_display_name(mapping.source_display_name, remote_workspace_label)
         else:
             entry = dir_by_uid.get(uid)
-            display = (entry.display_name or entry.real_name) if entry else None
+            display = (
+                entry.display_name
+                if entry and isinstance(entry.display_name, str) and entry.display_name.strip()
+                else None
+            )
             if not display:
                 display = (people.get(uid) or {}).get("name")
             if display:
-                rep = helpers.format_unmapped_author_label(display, remote_workspace_label)
+                rep = helpers.code_ticked_display_name(display, remote_workspace_label)
             else:
-                rep = helpers.format_unmapped_author_label(uid, remote_workspace_label)
+                rep = helpers.code_ticked_display_name("Someone", remote_workspace_label)
         msg_text = re.sub(rf"<@{re.escape(uid)}>", rep, msg_text)
 
     return msg_text

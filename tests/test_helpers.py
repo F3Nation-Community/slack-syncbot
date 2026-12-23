@@ -809,6 +809,15 @@ class TestApplyMentionedUsersCap:
         assert "<@U054_D>" in out
         assert "<@U050>" not in out
 
+    def test_a_mention_follows_its_id_not_the_list_order(self):
+        mentioned = [{"user_id": "U0LINUS", "user_name": "Linus"}, {"user_id": "U0ADA", "user_name": "Ada"}]
+        with patch(
+            "helpers.user_map.resolve_mention_for_workspace",
+            side_effect=lambda **kw: f"<@{kw['source_user_id']}_D>",
+        ):
+            out = apply_mentioned_users("<@U0ADA> asks <@U0LINUS>", MagicMock(), MagicMock(), mentioned, 1, 2)
+        assert out == "<@U0ADA_D> asks <@U0LINUS_D>"
+
 
 class TestNotifySourceUserError:
     def test_opens_dm_with_format_error_details(self):

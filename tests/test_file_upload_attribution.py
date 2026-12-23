@@ -40,10 +40,8 @@ class TestFromLineUsername:
 
     def test_code_ticked_matches_unmapped_mentions(self):
         from helpers.core import code_ticked_display_name
-        from helpers.user_map import format_unmapped_author_label
 
         assert code_ticked_display_name("Workspace B", "Workspace A") == "`Workspace B (Workspace A)`"
-        assert format_unmapped_author_label("Workspace B", "Workspace A") == "`Workspace B (Workspace A)`"
         assert "@" not in code_ticked_display_name("Ada", "WS")
         assert "[" not in code_ticked_display_name("Ada", "WS")
 

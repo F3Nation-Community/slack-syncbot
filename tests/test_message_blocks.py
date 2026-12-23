@@ -612,8 +612,8 @@ class TestRewriteContentBlocksRichText:
         assert els[2] == {"type": "text", "text": "U_NONE (Workspace A)", "style": {"code": True}}
 
     def test_rich_text_unmapped_user_uses_code_ticked_display_name(self):
+        from helpers.core import code_ticked_display_name
         from helpers.message_blocks import rewrite_content_blocks
-        from helpers.user_map import format_unmapped_author_label
 
         blocks = [
             {
@@ -633,7 +633,7 @@ class TestRewriteContentBlocksRichText:
             blocks,
             lambda t: t,
             lambda _u: None,
-            lambda _u: format_unmapped_author_label("Ada Lovelace", "Workspace A"),
+            lambda _u: code_ticked_display_name("Ada Lovelace", "Workspace A"),
         )
         els = out[0]["elements"][0]["elements"]
         assert els[0] == {

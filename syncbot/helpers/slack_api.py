@@ -141,18 +141,8 @@ def get_app_display_name(client: WebClient) -> str:
     profile = user.get("profile") if isinstance(user, dict) else None
     if not isinstance(profile, dict):
         profile = {}
-    name = ""
-    for candidate in (
-        profile.get("display_name"),
-        profile.get("real_name"),
-        user.get("real_name") if isinstance(user, dict) else None,
-        user.get("name") if isinstance(user, dict) else None,
-    ):
-        if isinstance(candidate, str) and candidate.strip():
-            name = candidate.strip()
-            break
-    if not name:
-        name = "SyncBot"
+    display_name = profile.get("display_name")
+    name = display_name.strip() if isinstance(display_name, str) and display_name.strip() else "SyncBot"
     if cache_key:
         _cache_set(cache_key, name, ttl=3600)
     return name
@@ -211,7 +201,11 @@ def slack_error_code(exc: BaseException | None) -> str:
 
 
 def get_user_info(client: WebClient, user_id: str) -> tuple[str | None, str | None]:
-    """Return (display_name, profile_image_url) for a Slack user."""
+    """Return (display_name, profile_image_url) for a Slack user.
+
+    The name is ``profile.display_name`` only. ``real_name`` is never returned.
+    Callers use their own generic fallback when the display name is blank.
+    """
     fingerprint = _token_fingerprint(client)
     cache_key = f"user_info:{fingerprint}:{user_id}" if fingerprint else f"user_info:{user_id}"
     cached = _cache_get(cache_key)
@@ -224,9 +218,8 @@ def get_user_info(client: WebClient, user_id: str) -> tuple[str | None, str | No
         log_debug("get_user_info", user_id=user_id, error=str(exc))
         return None, None
 
-    user_name = (
-        safe_get(res, "user", "profile", "display_name") or safe_get(res, "user", "profile", "real_name") or None
-    )
+    display_name = safe_get(res, "user", "profile", "display_name")
+    user_name = display_name.strip() if isinstance(display_name, str) and display_name.strip() else None
     user_profile_url = safe_get(res, "user", "profile", "image_192")
 
     result = (user_name, user_profile_url)

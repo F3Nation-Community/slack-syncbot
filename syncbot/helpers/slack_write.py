@@ -9,7 +9,7 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 
 from helpers.conversations import get_user_token
-from helpers.core import format_synced_from_line, safe_get
+from helpers.core import code_ticked_display_name, format_synced_from_line, safe_get
 from helpers.files import upload_files_to_slack
 from helpers.message_blocks import (
     add_copy_note,
@@ -25,7 +25,6 @@ from helpers.slack_api import delete_message, post_message, slack_error_code
 from helpers.slack_ts import slack_message_ts
 from helpers.user_map import (
     apply_mentioned_users,
-    format_unmapped_author_label,
     get_display_name_and_icon_for_synced_message,
     parse_mentioned_users,
     resolve_channel_references,
@@ -118,7 +117,7 @@ def build_target_blocks(
         tag = resolved_by_uid.get(uid)
         if tag and not re.fullmatch(r"<@\w+>", tag):
             return tag
-        return format_unmapped_author_label(names.get(uid) or uid, source_workspace_name)
+        return code_ticked_display_name(names.get(uid) or "Someone", source_workspace_name)
 
     rewritten = rewrite_content_blocks(content_blocks, rewrite_mrkdwn, map_user_id, unmapped_label)
     return trim_target_blocks(rewritten + (photo_blocks or []))
@@ -260,7 +259,7 @@ def _mentioned_users_from_envelope(envelope: dict[str, Any]) -> list[dict]:
         out.append(
             {
                 "user_id": uid,
-                "user_name": person.get("name") or uid,
+                "user_name": person.get("name"),
                 "email": person.get("email"),
                 "user_profile_url": person.get("avatar_url"),
             }
@@ -362,21 +361,18 @@ def slack_write_create(
 
     bot_token = _bot_token_for(workspace)
     target_client = WebClient(token=bot_token)
-    mapped_user_id = envelope.get("mapped_user_id")
-    if mapped_user_id:
-        target_display_name, target_icon_url, author_is_mapped = user_name, user_avatar_url, True
-    else:
-        target_display_name, target_icon_url, author_is_mapped, mapped_user_id = (
-            get_display_name_and_icon_for_synced_message(
-                source_user_id or "",
-                source_workspace_id,
-                user_name,
-                user_avatar_url,
-                target_client,
-                workspace.id,
-                source_client=source_client,
-            )
+    target_display_name, target_icon_url, author_is_mapped, mapped_user_id = (
+        get_display_name_and_icon_for_synced_message(
+            source_user_id or "",
+            source_workspace_id,
+            user_name,
+            user_avatar_url,
+            target_client,
+            workspace.id,
+            source_client=source_client,
+            known_mapped_user_id=envelope.get("mapped_user_id"),
         )
+    )
     name_for_target = target_display_name or user_name or "Someone"
     remote_workspace_label = None if author_is_mapped else workspace_name
 

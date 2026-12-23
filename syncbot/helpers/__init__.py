@@ -170,7 +170,6 @@ from helpers.sync_pipeline import NO_RESPONSE, run_sync_pipeline
 from helpers.user_map import (
     _upsert_single_user_to_directory,
     ensure_mapped_target_user_id,
-    format_unmapped_author_label,
     normalize_display_name,
     note_message_link_names,
     parse_mentioned_users,
@@ -270,7 +269,6 @@ __all__ = [
     "is_self_instance",
     "is_stub_workspace",
     "get_groups_for_workspace",
-    "format_unmapped_author_label",
     "get_oauth_flow",
     "get_public_base_url",
     "capture_public_base",
