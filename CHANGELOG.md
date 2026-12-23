@@ -32,6 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused copy pauses that Channel when SyncBot was removed or the Channel was archived
 - A reply, edit, delete, or reaction that arrives during a copy is applied once the copy lands
 
+
+## [1.8.1] - 2026-11-27
+
+### Changed
+
+- AWS Lambda uses 512 MB and loads the app before the first request
+
+### Fixed
+
+- A new AWS Lambda instance no longer compiles every module from source on its first request
+
+
 ## [1.8.0] - 2026-11-10
 
 ### Added
