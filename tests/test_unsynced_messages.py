@@ -510,7 +510,7 @@ class TestOldMessages:
         row.created_at = created_at
         return [(row, _workspace(1, "Workspace A"))]
 
-    def test_older_than_the_sync_is_done_and_newer_is_retried(self):
+    def test_only_a_ts_older_than_the_sync_is_before_it(self):
         started = datetime(2026, 11, 1, tzinfo=UTC)
         with (
             patch("helpers.sync_participation.get_channel_memberships", return_value=self._memberships(started)),

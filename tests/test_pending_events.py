@@ -176,7 +176,7 @@ class TestEachKindsColumns:
 
     def test_an_unknown_kind_is_refused(self, pending_db):
         with patch("helpers.pending_events.log_warning") as warn:
-            assert remember_pending_event("follow_up", **_replay()) is None
+            assert remember_pending_event("unknown", **_replay()) is None
 
         warn.assert_called_once()
         assert _rows() == []

@@ -76,17 +76,16 @@ class TestConvertRow:
     @pytest.mark.parametrize(
         ("kind", "fingerprint", "user"),
         [
-            ("follow_up", "C1:1.000000", "1.000000"),
             ("message", "C_TGT", "U_MAPPED"),
             ("message", "C_TGT:not-a-ts", "U_MAPPED"),
             ("reaction_added", "C_TGT:200.000000", "U_MAPPED"),
             ("reaction_event", "C_TGT:200.000000:wave", "U_SRC"),
             ("pending_share", "C_TGT:F1", "v2|postabc|7|||"),
             ("pending_share", "C_TGT:F1", "v1|postabc|seven|||"),
-            ("something_else", "x", "U1"),
+            ("unknown", "x", "U1"),
         ],
     )
-    def test_unreleased_and_unparsable_rows_are_dropped(self, kind, fingerprint, user):
+    def test_an_unknown_kind_or_a_row_that_does_not_parse_is_dropped(self, kind, fingerprint, user):
         assert _convert(kind, fingerprint, user=user) is None
 
 
@@ -115,7 +114,7 @@ def _seed_old_rows(now):
         ("T2", "U_MAPPED", "reaction_added", "C_TGT:200.000000:thumbsup::skin-tone-2"),
         ("T2", "U_SRC", "reaction_event", "C_TGT:200.000000:wave:3.000000"),
         ("T2", f"v1|postabc|7|U_SRC|{source.id}|U_MAPPED", "pending_share", "C_TGT:F1"),
-        ("T1", "1.000000", "follow_up", "C1:1.000000"),
+        ("T2", "U_MAPPED", "unknown", "C_TGT:200.000000"),
         ("T2", "U_MAPPED", "message", "C_TGT"),
     ]
     with get_engine().begin() as conn:
@@ -130,7 +129,7 @@ def _seed_old_rows(now):
     return source
 
 
-def test_023_copies_released_rows_and_the_helpers_read_them(real_db):
+def test_023_copies_rows_and_the_helpers_read_them(real_db):
     from db import DbManager, _alembic_config, schemas
     from helpers.pending_events import (
         FILE_ECHO,

@@ -8,10 +8,10 @@ Every ``user_action_echoes`` row packed its values into ``user_id`` and
 ``fingerprint`` strings. ``pending_events`` gives each value its own column,
 sized for an id or a timestamp, so content has nowhere to go.
 
-Released kinds are copied over, so an echo in flight during the deploy still
-skips SyncBot's own write (a lost one would sync back as a duplicate). Rows of
-the unreleased kind ``follow_up`` (this table's ``replay``) are dropped, as is a
-row that does not parse; the table is ephemeral with a 10-minute TTL.
+Each row is copied over, so an echo in flight during the deploy still skips
+SyncBot's own write (a lost one would sync back as a duplicate). A row of an
+unknown kind, or one that does not parse, is dropped; the table is ephemeral
+with a 10-minute TTL.
 
 The downgrade recreates ``user_action_echoes`` empty and drops ``pending_events``.
 
