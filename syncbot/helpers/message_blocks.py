@@ -1188,6 +1188,17 @@ def _find_message_link_labels(text: str | None, blocks: list | None) -> list[tup
     return found
 
 
+def is_missing_link_preview(attachments: list[dict] | None, text: str | None, blocks: list | None) -> bool:
+    """True when the source has a bare message link that Slack has not previewed yet."""
+    bare = {key for key, own_words in _find_message_link_labels(text, blocks) if not own_words}
+    shown = {
+        get_message_link_key(item.get("from_url") or item.get("original_url"))
+        for item in attachments or []
+        if isinstance(item, dict)
+    }
+    return not bare <= shown
+
+
 def drop_previews_of_labeled_links(
     attachments: list[dict] | None,
     text: str | None,

@@ -474,6 +474,178 @@ class TestForwardHandler:
         mocks["notify"].assert_not_called()
 
 
+class TestLinkPreviewWait:
+    """A new message with a bare message link waits for Slack's preview, so the link and its quote post together."""
+
+    photo = _source_photo("F0PHOTO123", "photo.jpg")
+    address = {"source_team_id": "T0WORKSPACEA", "source_channel_id": "C0ANNOUNCE", "source_ts": "1795670312.814729"}
+
+    def _create(self, stored, *, text=f"see <{FORWARD_PERMALINK}>", late=0.0, attachments=None, **event_fields):
+        """Run a create whose message Slack stores as each of *stored* in turn. Returns the mocks and the sleeps."""
+        body = forwarded_app_post_body(text=text)
+        event = body["event"]
+        event.pop("attachments")
+        event.update(event_fields)
+        if attachments:
+            event["attachments"] = attachments
+        clock = {"now": float(event["ts"]) + late}
+        remembered = []
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        stored = list(stored)
+        reads = []
+
+        def read(_client, _channel_id, ts, *, thread_ts=None):
+            if ts != event["ts"]:
+                return None  # The quoted author's lookup reads the linked message.
+            reads.append(thread_ts)
+            message = stored.pop(0)
+            if isinstance(message, Exception):
+                raise message
+            return {**event, **message}
+
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack, **{"handlers.message._build_file_context": ([], [])})
+            stack.enter_context(patch("handlers.message.time", SimpleNamespace(time=lambda: clock["now"], sleep=sleep)))
+            stack.enter_context(patch("handlers.message.helpers.fetch_source_message", side_effect=read))
+            mocks["download"] = stack.enter_context(
+                patch(
+                    "handlers.message._download_forward_files",
+                    side_effect=lambda files, *_args: [{"name": "photo.jpg", "slack_file_id": f["id"]} for f in files],
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "handlers.message.helpers.remember_pending_event",
+                    side_effect=lambda kind, **address: remembered.append((kind, address)),
+                )
+            )
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+        mocks["reads"] = reads
+        mocks["remembered"] = remembered
+        return mocks, sleeps
+
+    def _new_post(self, mocks):
+        mocks["new_post"].assert_called_once()
+        return mocks["new_post"].call_args.args[3], mocks["new_post"].call_args.args[5]
+
+    def test_the_link_is_copied_with_the_card_and_photos_of_its_preview(self):
+        preview = _preview([self.photo], "for sale")
+
+        mocks, sleeps = self._create([{}, {}, {"attachments": [preview]}])
+
+        ctx, files = self._new_post(mocks)
+        assert ctx["attachments"] == build_attachments_for_sync([preview])
+        assert [file["slack_file_id"] for file in files] == ["F0PHOTO123"]
+        assert sleeps == [1, 1]
+        assert mocks["remembered"] == [("link_preview", self.address)]
+
+    def test_a_preview_that_came_with_the_message_is_remembered_too(self):
+        mocks, _sleeps = self._create([], attachments=[_preview([], "for sale")])
+
+        self._new_post(mocks)
+        assert mocks["remembered"] == [("link_preview", self.address)]
+
+    def test_a_preview_still_missing_is_left_for_its_edit(self):
+        other = "https://workspace-a.slack.com/archives/C0GENERAL/p1793823790552999"
+        one_of_two = [{"attachments": [_preview([], "one")]}] * 20
+
+        mocks, _sleeps = self._create(one_of_two, text=f"<{FORWARD_PERMALINK}> <{other}>")
+
+        ctx, _files = self._new_post(mocks)
+        assert len(ctx["attachments"]) == 1
+        assert mocks["remembered"] == []
+
+    def test_two_links_wait_for_both_previews(self):
+        other = "https://workspace-a.slack.com/archives/C0GENERAL/p1793823790552999"
+        one, two = _preview([], "one"), _preview([], "two", other)
+
+        mocks, _sleeps = self._create(
+            [{"attachments": [one]}, {"attachments": [one, two]}], text=f"<{FORWARD_PERMALINK}> <{other}>"
+        )
+
+        ctx, _files = self._new_post(mocks)
+        assert len(ctx["attachments"]) == 2
+
+    def test_a_link_slack_never_previews_is_copied_within_six_seconds(self):
+        mocks, sleeps = self._create([{}] * 20)
+
+        ctx, files = self._new_post(mocks)
+        assert (ctx["attachments"], files) == ([], [])
+        assert 5 <= sum(sleeps) <= 6
+
+    def test_a_message_that_is_already_old_is_read_once_without_a_wait(self):
+        mocks, sleeps = self._create([{}], late=60)
+
+        self._new_post(mocks)
+        assert len(mocks["reads"]) == 1
+        assert sleeps == []
+
+    def test_a_failed_read_copies_the_message_as_it_came(self):
+        mocks, sleeps = self._create([SlackApiError("slow", {"ok": False, "error": "ratelimited"})])
+
+        ctx, _files = self._new_post(mocks)
+        assert ctx["msg_text"] == f"see <{FORWARD_PERMALINK}>"
+        assert sleeps == []
+        assert mocks["warn"].call_args.args[0] == "link_preview_read_failed"
+
+    def test_nothing_is_read_when_no_preview_is_missing(self):
+        for text, attachments in (
+            ("good morning", None),
+            (f"see <{FORWARD_PERMALINK}|the morning report>", None),
+            (f"see <{FORWARD_PERMALINK}>", [_preview([], "for sale")]),
+            ("", [_share()]),
+        ):
+            mocks, sleeps = self._create([], text=text, attachments=attachments)
+            self._new_post(mocks)
+            assert mocks["reads"] == []
+            assert sleeps == []
+
+
+class TestCopiedLinkPreview:
+    """Slack sends a preview as an edit too. The copy already has it, so that edit does nothing, once."""
+
+    def _edit(self, *, attachments=None, pending=True, **message_fields):
+        body = _link_preview_body(f"see <{FORWARD_PERMALINK}>", subtype="message_changed")
+        message = body["event"]["message"]
+        message.update(message_fields)
+        if attachments is not None:
+            message["attachments"] = attachments
+        with ExitStack() as stack:
+            mocks = _handler_patches(stack, **{"handlers.message._build_file_context": ([], [])})
+            mocks["take"] = stack.enter_context(
+                patch("handlers.message.helpers.take_pending_event", return_value=pending)
+            )
+            mocks["download"] = stack.enter_context(patch("handlers.message._download_forward_files", return_value=[]))
+            respond_to_message_event(body, MagicMock(), MagicMock(), {})
+        return mocks
+
+    def test_the_preview_edit_is_taken_without_a_download(self):
+        mocks = self._edit()
+
+        mocks["take"].assert_called_once_with("link_preview", **TestLinkPreviewWait.address)
+        mocks["edit"].assert_not_called()
+        mocks["download"].assert_not_called()
+
+    def test_a_late_preview_reaches_the_copy(self):
+        self._edit(pending=False)["edit"].assert_called_once()
+
+    def test_an_authors_edit_and_other_previews_always_reach_the_copy(self):
+        website = {"original_url": "https://example.com", "service_name": "Example", "title": "Example"}
+        for change in (
+            {"edited": {"user": "U0ADA", "ts": "1795670320.000000"}},
+            {"attachments": [_preview([], "for sale"), website]},
+            {"attachments": []},
+        ):
+            mocks = self._edit(**change)
+            mocks["edit"].assert_called_once()
+            mocks["take"].assert_not_called()
+
+
 class TestNothingReadable:
     def _body(self):
         body = forwarded_app_post_body()

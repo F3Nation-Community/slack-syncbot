@@ -91,6 +91,7 @@ from helpers.message_blocks import (
     get_message_link_key,
     get_share_files,
     is_image_only_attachment,
+    is_missing_link_preview,
     is_share_attachment,
     is_share_card,
     is_slack_hosted_media_url,
@@ -112,8 +113,10 @@ from helpers.oauth import (
 )
 from helpers.pending_events import (
     FILE_ECHO,
+    LINK_PREVIEW,
     MESSAGE_ECHO,
     check_pending_event,
+    remember_pending_event,
     take_pending_event,
     take_pending_events_to_replay,
 )
@@ -250,6 +253,7 @@ __all__ = [
     "collect_user_ids_from_blocks",
     "add_copy_note",
     "is_image_only_attachment",
+    "is_missing_link_preview",
     "drop_previews_of_labeled_links",
     "build_attachments_for_sync",
     "build_content_blocks_for_sync",
@@ -279,8 +283,10 @@ __all__ = [
     "get_publishing_post_records",
     "get_post_records",
     "FILE_ECHO",
+    "LINK_PREVIEW",
     "MESSAGE_ECHO",
     "check_pending_event",
+    "remember_pending_event",
     "take_pending_event",
     "take_pending_events_to_replay",
     "fetch_source_message",

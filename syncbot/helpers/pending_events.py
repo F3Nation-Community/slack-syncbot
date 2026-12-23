@@ -18,6 +18,8 @@ A *pending event* is any row of ``pending_events``. Its ``kind`` says which:
   message it acts on had PostMeta. That message's create takes it
   (:func:`take_pending_events_to_replay`) and replays it. A new reply waits on
   its parent (``source_thread_ts``); anything else waits on its own message.
+* :data:`LINK_PREVIEW`: a new message whose link preview is already in its copy.
+  Slack sends that preview as an edit too, and that edit takes the row once.
 
 The *target* columns are where SyncBot wrote a copy, or will write one. The
 *source* columns are where a person acted. A row holds only addresses: ids,
@@ -57,6 +59,7 @@ REACTION_REMOVED_ECHO = "reaction_removed"
 REACTION_ORDER = "reaction_event"
 PENDING_SHARE = "pending_share"
 REPLAY = "replay"
+LINK_PREVIEW = "link_preview"
 
 _Row = schemas.PendingEvent
 
@@ -88,6 +91,7 @@ _COLUMNS: dict[str, _Columns] = {
         key=("source_team_id", "source_channel_id", "source_ts", "action"),
         optional=("source_thread_ts", "source_user_id", "reaction", "event_ts"),
     ),
+    LINK_PREVIEW: _Columns(key=("source_team_id", "source_channel_id", "source_ts")),
 }
 
 

@@ -1,6 +1,7 @@
 """Message sync handlers — new posts, replies, edits, deletes, and files."""
 
 import re
+import time
 import uuid
 from logging import Logger
 
@@ -244,6 +245,57 @@ def _fold_event_attachments(event: dict, ctx: EventContext, client: WebClient | 
     is_edit = helpers.safe_get(event, "subtype") == "message_changed"
     own_ids = [] if is_edit else ctx.get("block_file_ids") or []
     ctx["block_file_ids"] = [*own_ids, *ctx["quote_file_ids"]]
+
+
+# Slack previews a pasted message link up to about 3 seconds after the message.
+_PREVIEW_WAIT_S = 6
+_PREVIEW_INTERVAL_S = 1
+
+
+def _add_link_previews(body: dict, client: WebClient, ctx: EventContext) -> dict:
+    """*body* with Slack's previews of the message links in a new message.
+
+    Slack adds a preview just after the message, as an edit. The create waits for it, so
+    the link and its quote are copied in one post, the way a forward is. A later preview
+    reaches the copy as an edit.
+    """
+    event = body.get("event") or {}
+    text, blocks = event.get("text"), helpers.get_event_layout_blocks(event)
+    attachments = helpers.get_event_attachments(event)
+    missing = helpers.is_missing_link_preview(attachments, text, blocks)
+    while missing:
+        try:
+            message = helpers.fetch_source_message(client, ctx["channel_id"], ctx["ts"], thread_ts=ctx.get("thread_ts"))
+        except Exception as exc:
+            log_warning("link_preview_read_failed", channel=ctx["channel_id"], ts=ctx["ts"], error=str(exc))
+            break
+        attachments = helpers.get_event_attachments(message) or attachments
+        missing = helpers.is_missing_link_preview(attachments, text, blocks)
+        if missing and (message is None or time.time() + _PREVIEW_INTERVAL_S > float(ctx["ts"]) + _PREVIEW_WAIT_S):
+            log_info("link_preview_not_ready", channel=ctx["channel_id"], ts=ctx["ts"])
+            break
+        if missing:
+            time.sleep(_PREVIEW_INTERVAL_S)
+    if not missing and any(item.get("is_msg_unfurl") and not item.get("is_share") for item in attachments):
+        helpers.remember_pending_event(helpers.LINK_PREVIEW, **_link_preview_address(ctx))
+    return {**body, "event": {**event, "attachments": attachments}}
+
+
+def _link_preview_address(ctx: EventContext) -> dict:
+    return {"source_team_id": ctx["team_id"], "source_channel_id": ctx["channel_id"], "source_ts": ctx["ts"]}
+
+
+def _is_copied_link_preview(event: dict, ctx: EventContext) -> bool:
+    """True once, for the edit that only brings the link previews the create already copied.
+
+    Slack marks an author's edit with ``edited``, and never a preview.
+    """
+    attachments = helpers.get_event_attachments(event)
+    if ctx["event_subtype"] != "message_changed" or helpers.safe_get(event, "message", "edited"):
+        return False
+    if not attachments or not all(helpers.is_share_attachment(item) for item in attachments):
+        return False
+    return helpers.take_pending_event(helpers.LINK_PREVIEW, **_link_preview_address(ctx))
 
 
 def _get_source_permalink(client: WebClient, channel_id: str | None, ts: str | None) -> str | None:
@@ -1154,6 +1206,9 @@ def respond_to_message_event(
             ):
                 log_debug("message_skip", reason="message_echo", **trace)
                 return
+        if _is_copied_link_preview(event, ctx):
+            log_debug("message_skip", reason="link_preview_copied", **trace)
+            return
         is_create = event_subtype not in ("message_changed", "message_deleted")
         if is_create and helpers.post_meta_exists_for_channel_ts(channel_id, ts):
             log_debug("message_skip", reason="copy_exists", **trace)
@@ -1174,6 +1229,8 @@ def respond_to_message_event(
         forward_missing = False
         forward_downloads: list[dict] = []
         if has_targets:
+            if is_create:
+                file_body = _add_link_previews(file_body, client, ctx)
             _enrich_event_fields_for_sync(file_body, client, ctx)
             photo_blocks, direct_files = _build_file_context(
                 file_body,
