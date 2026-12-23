@@ -30,8 +30,8 @@ Once the request has the `SyncBot-Federation` User-Agent and federation is on, m
 | Method | Path | Purpose |
 |--------|------|---------|
 | `POST` | `/api/federation/pair` | Accept an incoming external connection request (Ed25519-signed body) |
-| `POST` | `/api/federation/message` | Receive and apply a message-create envelope (`file_refs`, public `images`, optional `reply_broadcast`); 409 `incomplete_file`, `assemble_failed`, or `parent_missing` |
-| `POST` | `/api/federation/message/edit` | Receive and apply a message-edit envelope; JSON may include public `images` |
+| `POST` | `/api/federation/message` | Receive and apply a message-create envelope (`file_refs`, public `images`, `attachments`, optional `reply_broadcast`); 409 `incomplete_file`, `assemble_failed`, or `parent_missing` |
+| `POST` | `/api/federation/message/edit` | Receive and apply a message-edit envelope; JSON may include public `images`, `attachments`, and `file_refs` |
 | `POST` | `/api/federation/message/delete` | Receive and apply a message-delete envelope from a connected instance |
 | `POST` | `/api/federation/message/react` | Receive and apply a reaction add or remove using the target channel's reaction type |
 | `POST` | `/api/federation/file/offer` | Announce a hashed file so the peer can skip or accept parts |

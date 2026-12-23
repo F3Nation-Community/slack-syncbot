@@ -232,8 +232,8 @@ Bolt OAuth (not in `schemas.py`) keys off Slack `team_id` / `user_id` strings, n
 
 | Table | Role |
 |-------|------|
-| `post_meta` | One row per copy (or Hybrid notice) on a `sync_channel`. Shared `post_id` ties origin and copies. `ts` is `DECIMAL(16,6)` — write and compare with `post_meta_ts()`, never `float`. `kind` distinguishes messages vs reaction notices. `posted_as_user_id` is the target user token that created the copy. `source_workspace_id` FKs `workspaces.id`. |
-| `user_directory` | Cached profiles per workspace (`slack_user_id`, email, names). Unique `(workspace_id, slack_user_id)`. Used for Auto Map and on-the-fly author map. |
+| `post_meta` | One row per copy (or Hybrid notice) on a `sync_channel`. Shared `post_id` ties origin and copies. `ts` is `DECIMAL(16,6)` — write and compare with `post_meta_ts()`, never `float`. Slack API arguments use `slack_message_ts()` (the string form). Both live in `helpers/slack_ts.py`. `kind` distinguishes messages vs reaction notices. `posted_as_user_id` is the target user token that created the copy. `source_workspace_id` FKs `workspaces.id`. |
+| `user_directory` | Cached profiles per workspace (`slack_user_id`, email, names). `display_name` is what a copy shows. `real_name` is kept so Auto Map can tell two people apart. Copies never read `real_name`. Unique `(workspace_id, slack_user_id)`. Used for Auto Map and on-the-fly author map. |
 | `user_mappings` | Map from `(source_workspace_id, source_user_id)` to `target_user_id` (nullable for explicit no-map). Optional `group_id`. |
 
 **Ephemeral (omitted from full-instance backup)**
@@ -241,7 +241,7 @@ Bolt OAuth (not in `schemas.py`) keys off Slack `team_id` / `user_id` strings, n
 | Table | Role |
 |-------|------|
 | `processed_events` | Slack Events API claim on `(team_id, event_id)`. |
-| `pending_events` | Pending events: one event waiting on another. Only rows from the last 10 minutes count; keep-warm, `/health`, and `/ready` sweep older ones (`purge_expired_pending_events` in `refresh_instance`), and a handler deletes only the rows it takes. Slack addresses only (ids, timestamps, and a reaction's name, which is its id), never content: a replay reads the message again from Slack. The target side is where SyncBot wrote a copy, or will write one; the source side is where a person acted. `kind` is SyncBot's own user-token write (`message`, `file`, `reaction_added`, `reaction_removed`), the reaction order on a target (`reaction_event`), a file share waiting for its ts (`pending_share`), or a reply, edit, delete, or reaction waiting for its message's PostMeta (`replay`). `remember_pending_event`, `check_pending_event`, and `take_pending_event` serve every kind. Each kind fills only its own columns. No unique key: a take is one `DELETE … WHERE`. Dashed lines in the diagram are references by value, not foreign keys. |
+| `pending_events` | Pending events: one event waiting on another. Only rows from the last 10 minutes count; keep-warm, `/health`, and `/ready` sweep older ones (`purge_expired_pending_events` in `refresh_instance`), and a handler deletes only the rows it takes. Slack addresses only (ids, timestamps, and a reaction's name, which is its id), never content: a replay reads the message again from Slack. The target side is where SyncBot wrote a copy, or will write one; the source side is where a person acted. `kind` is SyncBot's own user-token write (`message`, `file`, `reaction_added`, `reaction_removed`), the reaction order on a target (`reaction_event`), a file share waiting for its ts (`pending_share`), a reply, edit, delete, or reaction waiting for its message's PostMeta (`replay`), or a link preview that is already in the copy and that Slack will send again as an edit (`link_preview`). `remember_pending_event`, `check_pending_event`, and `take_pending_event` serve every kind. Each kind fills only its own columns. No unique key: a take is one `DELETE … WHERE`. Dashed lines in the diagram are references by value, not foreign keys. |
 | `federation_file_parts` | See above. |
 | `slack_oauth_states` | Bolt OAuth CSRF state. |
 
@@ -272,13 +272,13 @@ SyncBot builds one source-canonical envelope and sends it through [`run_sync_pip
 
 **Same-instance** means the target workspace is live on this install ([`is_local_workspace`](../syncbot/helpers/workspace_kind.py#L50)). **Cross-instance** means the Channel belongs to a workspace on a peer install ([`is_stub_workspace`](../syncbot/helpers/workspace_kind.py#L63)). That workspace is still a stub row in the database; the pipeline talks to the peer instead of posting with a local bot token.
 
-1. Slack POSTs `/slack/events`. Bolt matches every event in [`app.py`](../syncbot/app.py#L473). [`main_response`](../syncbot/app.py#L394) acks Slack, then [`MAIN_MAPPER`](../syncbot/routing.py#L170) sends `message` to [`respond_to_message_event`](../syncbot/handlers/message.py#L846) and `reaction_added` / `reaction_removed` to [`handle_reaction`](../syncbot/handlers/reaction_event.py#L54). [`run_claimed`](../syncbot/db/event_claims.py#L129) claims Slack `event_id` + `team_id` so a retry does not double-apply.
-2. The handler builds one envelope with [`build_envelope`](../syncbot/helpers/envelope.py#L35) (people, source channel and workspace, body, optional files) and builds origin PostMeta with [`build_origin_post_meta_rows`](../syncbot/helpers/post_meta.py#L209). A new top-level post does that in [`_handle_new_post`](../syncbot/handlers/message.py#L491). A thread reply is [`_handle_thread_reply`](../syncbot/handlers/message.py#L571). A reaction is [`_sync_reaction_records`](../syncbot/handlers/reaction_event.py#L12). Origin rows are persisted after the pipeline returns. A same-instance copy is persisted inside `apply_target`. A cross-instance copy on this install is saved from the peer response.
+1. Slack POSTs `/slack/events`. Bolt matches every event in [`app.py`](../syncbot/app.py#L473). [`main_response`](../syncbot/app.py#L394) acks Slack, then [`MAIN_MAPPER`](../syncbot/routing.py#L170) sends `message` to [`respond_to_message_event`](../syncbot/handlers/message.py#L989) and `reaction_added` / `reaction_removed` to [`handle_reaction`](../syncbot/handlers/reaction_event.py#L62). [`run_claimed`](../syncbot/db/event_claims.py#L129) claims Slack `event_id` + `team_id` so a retry does not double-apply.
+2. The handler builds one envelope with [`build_envelope`](../syncbot/helpers/envelope.py#L35) (people, source channel and workspace, body, optional files) and builds origin PostMeta with [`build_origin_post_meta_rows`](../syncbot/helpers/post_meta.py#L209). A new top-level post does that in [`_handle_new_post`](../syncbot/handlers/message.py#L633). A thread reply is [`_handle_thread_reply`](../syncbot/handlers/message.py#L713). A reaction is [`_sync_reaction_records`](../syncbot/handlers/reaction_event.py#L12). Origin rows are persisted after the pipeline returns. A same-instance copy is persisted inside `apply_target`. A cross-instance copy on this install is saved from the peer response.
 3. [`run_sync_pipeline`](../syncbot/helpers/sync_pipeline.py#L63) calls [`iter_publish_targets`](../syncbot/helpers/sync_participation.py#L322). That finds every subscribing Channel in syncs where the origin publishes, and deduplicates by workspace and channel.
 4. A top-level create keeps every publish target. A thread create (and a file in a thread) goes same-instance only to Channels that already have the parent PostMeta (`is_thread_create` in [`run_sync_pipeline`](../syncbot/helpers/sync_pipeline.py#L99)). Trusted cross-instance Channels still get that envelope; the peer returns 409 if it has no parent.
-5. Same-instance targets run [`apply_target`](../syncbot/helpers/sync_apply.py#L67) in the [local loop](../syncbot/helpers/sync_pipeline.py#L215-L224). Cross-instance targets run [`deliver_remote`](../syncbot/federation/deliver.py#L259) in the [peer loop](../syncbot/helpers/sync_pipeline.py#L279-L285): [`stage_unique_files_for_peer`](../syncbot/federation/deliver.py#L359) first, then the envelope. Origin puts that Channel's Slack ts on the envelope as `target_ts` when it already has the copy row. [`build_remote_envelope`](../syncbot/federation/deliver.py#L63) adds `channel_id` and drops local integer ids.
-6. On the peer, [`handle_message`](../syncbot/federation/api.py#L1089) applies an inbound create. Replies use [`_inbound_thread_ts`](../syncbot/federation/api.py#L153) (`target_ts`, or PostMeta on the resolved SyncChannel). Inbound edits, deletes, and reactions ([`handle_message_edit`](../syncbot/federation/api.py#L1200), [`handle_message_delete`](../syncbot/federation/api.py#L1262), [`handle_message_react`](../syncbot/federation/api.py#L1323)) need that PostMeta row. Missing parent is 409 `parent_missing` ([`_parent_missing`](../syncbot/federation/api.py#L171)). Missing file parts are 409 `incomplete_file`. A complete part set that does not assemble is 409 `assemble_failed` ([materialize loop](../syncbot/federation/api.py#L1140-L1145)).
-7. The copy's inbound create is skipped in [`respond_to_message_event`](../syncbot/handlers/message.py#L1057) (user-token echo and copy PostMeta). Reactions, thread replies, edits, and deletes on a publishing Channel still fan out on that message's shared `post_id`. There is no second hop: [`iter_publish_targets`](../syncbot/helpers/sync_participation.py#L322) does not walk the target Channel's other groups.
+5. Same-instance targets run [`apply_target`](../syncbot/helpers/sync_apply.py#L67) in the [local loop](../syncbot/helpers/sync_pipeline.py#L215-L224). Cross-instance targets run [`deliver_remote`](../syncbot/federation/deliver.py#L260) in the [peer loop](../syncbot/helpers/sync_pipeline.py#L279-L285): [`stage_unique_files_for_peer`](../syncbot/federation/deliver.py#L376) first, then the envelope. Origin puts that Channel's Slack ts on the envelope as `target_ts` when it already has the copy row. [`build_remote_envelope`](../syncbot/federation/deliver.py#L65) adds `channel_id` and drops local integer ids.
+6. On the peer, [`handle_message`](../syncbot/federation/api.py#L1140) applies an inbound create. Replies use [`_inbound_thread_ts`](../syncbot/federation/api.py#L153) (`target_ts`, or PostMeta on the resolved SyncChannel). Inbound edits, deletes, and reactions ([`handle_message_edit`](../syncbot/federation/api.py#L1226), [`handle_message_delete`](../syncbot/federation/api.py#L1292), [`handle_message_react`](../syncbot/federation/api.py#L1354)) need that PostMeta row. Missing parent is 409 `parent_missing` ([`_parent_missing`](../syncbot/federation/api.py#L171)). Missing file parts are 409 `incomplete_file`. A complete part set that does not assemble is 409 `assemble_failed` ([`_materialize_inbound_files`](../syncbot/federation/api.py#L1106)).
+7. The copy's inbound create is skipped in [`respond_to_message_event`](../syncbot/handlers/message.py#L1213) (user-token echo and copy PostMeta). Reactions, thread replies, edits, and deletes on a publishing Channel still fan out on that message's shared `post_id`. There is no second hop: [`iter_publish_targets`](../syncbot/helpers/sync_participation.py#L322) does not walk the target Channel's other groups.
 
 A thread reply in Workspace A `#general` from Ada Lovelace looks like this before fan-out. Edits, deletes, and reactions use that message `post_id` and do not carry `thread_post_id`. Federation outbound adds `channel_id` and `target_ts`, and drops local integer ids (`source_workspace_id`, `source_sync_channel_id`, `mapped_user_id`).
 
@@ -296,6 +296,7 @@ A thread reply in Workspace A `#general` from Ada Lovelace looks like this befor
     {
       "user_id": "U0ADA",
       "name": "Ada Lovelace",
+      "email": "ada@example.com",
       "avatar_url": "https://example.com/ada.png"
     }
   ],
@@ -306,18 +307,22 @@ A thread reply in Workspace A `#general` from Ada Lovelace looks like this befor
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "name": "notes.pdf",
       "mimetype": "application/pdf",
-      "size": 2048
+      "size": 2048,
+      "slack_file_id": "F0NOTES"
     }
   ],
   "source_user_id": "U0ADA",
   "user_name": "Ada Lovelace",
   "user_avatar_url": "https://example.com/ada.png",
   "workspace_name": "Workspace A",
-  "source_ts": "1730000000.000100"
+  "source_ts": "1730000000.000100",
+  "attachments": []
 }
 ```
 
 Public GIF URLs travel as `images` (`url`, `alt_text`) instead of `file_refs`. A reaction envelope is `kind` `reaction`, `action` `add` or `remove`, plus `reaction` and `event_ts` (last-write-wins).
+
+**People on a copy.** The envelope `user_name` and `people[].name` come from [`get_user_info`](../syncbot/helpers/slack_api.py#L203): Slack `profile.display_name` only. `real_name` stays on the directory for matching and is never shown on a copy. A bot post uses [`get_bot_info_from_event`](../syncbot/helpers/slack_api.py#L171) (the event's `username`) instead. That lookup is the diagram's `users.info` arrow, and it runs once, before fan-out. On a same-instance target, [`get_display_name_and_icon_for_synced_message`](../syncbot/helpers/user_map.py#L546) calls `get_user_info` again for the mapped person, and [`format_synced_from_line`](../syncbot/helpers/core.py#L32) is the bot from-line (`Name` or `Name (Workspace)`). A copy posted with that person's token does not send `username`; Slack shows their own profile. A peer uses the same function: the mapped display name in its workspace, or the source display name on `people` when nobody is mapped. An `@mention` is [`resolve_mention_for_workspace`](../syncbot/helpers/user_map.py#L590) here and [`_resolve_mentions_for_federated`](../syncbot/federation/api.py#L405) on a peer: `<@target>` when mapped, otherwise the source display name in code ticks. The title of a quote is that same display name, never an `@mention`. When Slack's card has no author id, the origin reads the linked message once for it.
 
 ```mermaid
 sequenceDiagram
@@ -340,12 +345,12 @@ sequenceDiagram
         S-->>SB: File bytes
     end
 
-    SB->>S: users.info (resolve sender)
+    SB->>S: get_user_info (display name, avatar)
     S-->>SB: display_name, avatar
 
     loop Each target
         alt Same-instance
-            SB->>SB: Re-map @mentions and rewrite #channel
+            SB->>SB: resolve_mention_for_workspace and resolve_channel_references
             alt Has files
                 SB->>T: completeUploadExternal
             else Text only
@@ -354,7 +359,7 @@ sequenceDiagram
             T-->>SB: ts
             SB->>DB: Save copy PostMeta
         else Cross-instance
-            SB->>SB: Rewrite #channel on origin
+            SB->>SB: rewrite_envelope_channel_refs on origin
             opt Files
                 SB->>P: Stage file parts
             end
@@ -388,7 +393,9 @@ The same envelope path applies to edits (`chat.update`), deletes (`chat.delete`)
 - A text reply that lists the parent's files is identified by Slack fields (`thread_ts` differs from `ts`; subtype is not `file_share`; has text). Those files are ignored and the reply is synced. Also-send-to-channel (`thread_broadcast` / `reply_broadcast`) keeps its files.
 - A new file in a thread arrives as `subtype=file_share`, or as a file-only thread message when Slack omits the subtype.
 - Slack-hosted `video` / `image` Block Kit URLs (`files.slack.com`) and `slack_file` images are not copied. The file bytes still go through `files[]` and `file_refs`. An image block whose Slack file is not in `files[]` is read with `files.info` first. A Slack-file image inside a `section` or `context` is dropped. A video from another site becomes a link.
-- When Slack refuses a copy's blocks (`invalid_blocks`, `invalid_blocks_format`, `msg_blocks_too_long`), the create or edit posts the text once and logs `slack_write_blocks_refused`.
+- Only what fits in a quote is copied from a forwarded or linked message. A PNG, JPEG, or GIF is an image block inside the quote ([`_place_quote_photos`](../syncbot/helpers/slack_write.py#L464)): in its place among the quoted blocks, or after them when it was attached. Two or more attached photos scroll sideways in one `carousel`, held by a `layout`, and up to 10 of them count as one of the quote's 10 blocks. Each photo is uploaded without a Channel, and the write waits, up to 15 seconds, until `files.info` shows that Slack has processed it ([`get_ready_file_types`](../syncbot/helpers/files.py#L531)). Nothing of a quote is attached to the copy, so quoted photos stay apart from the author's own files. When something does not fit, such as a PDF, a video, or an eleventh block, the last line of the quote says that some of it is not shown.
+- A new message with a bare message link waits for Slack's preview, up to 6 seconds after it was posted ([`_add_link_previews`](../syncbot/handlers/message.py#L255)), so the link and its quote are one post, the way a forward is. Slack sends the same preview as an edit too, and that edit is skipped once. When a preview comes later, or the author adds a link in an edit, the edit adds the same quote. When an edit removes a preview, the quote is removed from the copy.
+- When Slack refuses a copy's blocks (`invalid_blocks`, `invalid_blocks_format`, `msg_blocks_too_long`), the create or edit posts the text once and logs `slack_write_blocks_refused`. A quote with photos is tried once more first, without them.
 - The bot token goes only to a URL that passes `is_slack_file_url` (`https://files.slack.com/`). An uploaded backup or migration file is read the same way and does not follow a redirect.
 - A file whose copy lives outside Slack (`is_external`, or mode `external`) is dropped from the event before the file checks, so it never waits for `file_share` and never sends the copy-failure DM. After enrich, its `external_url` is added as a link: a separate `rich_text` link block when the message has body blocks, and always in the text fallback. It is not downloaded or offered to a peer. Copies still set `unfurl_links` and `unfurl_media` false.
 - Free-plan files may be `hidden_by_limit` (no private URL). Target upload may return `storage_limit_reached`. Those shares fail and DM the source author.
@@ -396,7 +403,7 @@ The same envelope path applies to edits (`chat.update`), deletes (`chat.delete`)
 **Reactions**
 
 - A target with reaction type Off still receives the reaction envelope and skips apply for add and remove.
-- Reactions use the mapped person's target-workspace user token when possible. Hybrid falls back to a bot thread notice only when that person has not authorized or their target token is invalid.
+- Reactions use the mapped person's target-workspace user token when possible. Hybrid falls back to a bot thread notice only when that person has not authorized or their target token is invalid. That notice's username is `_mapped_notice_identity`, which calls `get_user_info` for the mapped person.
 - Before that notice, SyncBot probes the target emoji name with the bot token when the target is in another Slack workspace (same-instance cross-workspace or federation inbound). Same-workspace targets skip the probe because they share an emoji catalog. Direct-only, Off, and a successful native add never probe.
 - On Hybrid and Direct targets, unreact removes native reactions and deletes matching Hybrid notices (children first) via deterministic `rxn-` `post_id` rows in `post_meta` (`kind`, `parent_post_id`, `reaction`, `source_user_id`, `source_workspace_id`). A user deleting a notice on one target is a local tombstone only.
 - Native reactions SyncBot applied with a user token emit a normal `reaction_added` / `reaction_removed` as that person. Those echoes are remembered in `pending_events` and skipped inside `run_claimed` before fan-out.
@@ -406,7 +413,7 @@ The same envelope path applies to edits (`chat.update`), deletes (`chat.delete`)
 Slack delivers Events API payloads **at least once**. Message and reaction handlers claim Slack envelope `event_id` + `team_id` in `processed_events` before side effects.
 
 - A duplicate delivery is a no-op. A failed attempt releases the claim so the retry can recover.
-- SyncBot acknowledges an event before it does the work, so Slack does not send an event again just because its work was not ready. A reply, edit, delete, or reaction can arrive before (or while) its message is copied. In that case it is left pending in `pending_events` (where it happened, never what it said) and completes its claim; if that row cannot be written, the claim is released instead. Right after the message's copy is recorded, the create takes those pending events, reads each message again from the synced Channel, and replays it through the normal path (`leave_pending_event`, `_replay_pending_events`). A file copy whose ts arrives later, on its echo, replays the same way once the echo records it.
+- SyncBot acknowledges an event before it does the work, so Slack does not send an event again just because its work was not ready. A reply, edit, delete, or reaction can arrive before (or while) its message is copied. In that case it is left pending in `pending_events` (where it happened, never what it said) and completes its claim; if that row cannot be written, the claim is released instead. Right after the message's copy is recorded, the create takes those pending events, reads each message again with `fetch_source_message`, and replays it through the normal path (`leave_pending_event`, `_replay_pending_events`). A file copy whose ts arrives later, on its echo, replays the same way once the echo records it.
 - Envelopes that will never sync complete the claim as a no-op so Slack stops retrying them: SyncBot's own posts, a top-level plain message that is waiting for `file_share` because the files are not downloadable yet, and unsynced subtypes.
 - Local fixtures that omit `event_id` are processed without claiming.
 
@@ -422,18 +429,19 @@ At `LOG_LEVEL=DEBUG`, skip and fan-out steps emit structured `log_debug()` event
 
 Message bodies are taken from Block Kit when present. Slack `event.text` is a notification fallback: long app posts often arrive with newlines flattened to spaces and a truncated tail. The client **Show more** control is chrome on `blocks`, not a second payload.
 
-- SyncBot copies content blocks (`section`, `header`, `rich_text`, and similar), drops `actions` / `input` (those buttons belong to the source app), and skips `file` blocks that only have a source `slack_file` id.
-- A forward in a publishing Channel is recreated for every subscribing target, on this instance and across External Connections. Slack's forward card only exists in its client, so SyncBot rebuilds it as an attachment of Block Kit: the author linked to the source message, the date, `Posted in` (`From a thread in` for a reply, as the client says) and the source Channel, then the forwarded blocks. The link to the source goes above the card, labeled as Slack labels it: `Ada Lovelace in #channel (Workspace)`. A pasted link to another message copies the same way once Slack's preview arrives; a link with the author's own words gets no card. The source Channel's privacy is not a second gate. App attachments and link previews are copied as attachments. Target posts set `unfurl_links=false`, so the copied card is the preview.
-- Slack pastes a message as `message_mention`. SyncBot converts that to a labeled `link` and keeps the source URL. Unlabeled permalinks get the label Slack's client draws, `{name} in #channel (Workspace)`. Slack sends neither words, so the name is the preview's or forward's `author_subname` on the same event, else the linked message read with the source bot, else `message`. Existing link text is left alone. Target posts set `unfurl_links=false`.
-- When a `bot_message` has no usable blocks, SyncBot loads the stored message with `conversations.replies` (parent or in-thread ts).
+- SyncBot copies content blocks (`section`, `header`, `rich_text`, and similar), drops `actions` / `input` (those buttons belong to the source app), and skips `file` blocks that only have a source `slack_file` id. A typed message stores a heading as `rich_text_header` and a divider as `rich_text_divider`. Slack refuses those on a post, so the copy turns each heading into a `header` block and each divider into a `divider` block, and keeps the blank lines around them.
+- A forward in a publishing Channel is recreated for every subscribing target, on this instance and across External Connections, and a bare link to a message gets the same quote. Slack's forward card only exists in its client, so SyncBot rebuilds it as a `standard`-width `container`: the author's icon and name, the quoted date (like `Dec 21, 2026`), and the quoted blocks. The name is the mapped display name in the target workspace, linked to that person's profile. When nobody is mapped, it is the source display name with the workspace in parentheses and no link, and it is `Message` when the person cannot be identified. Slack's `author_name` and `author_subname` are not copied. Above the container, the copy shows `Message in #channel (Workspace)` linked to the source message, unless that link is already in the body. A container holds 10 blocks, and the attached photos are one of them. A quote that does not fit ends with a line that says so. A link with the author's own words gets no quote, and those words stay. The source Channel's privacy is not another gate.
+- App attachments and link previews are copied as attachments. Target posts set `unfurl_links=false`, so the copied card is the preview.
+- Slack pastes a message as `message_mention`. SyncBot converts that to a labeled `link` and keeps the source URL. Unlabeled permalinks get `Message in #channel (Workspace)`. Existing link text is left alone.
+- When a `bot_message` has no usable blocks, SyncBot loads the stored message with `fetch_source_message` (`conversations.replies`, parent or in-thread ts).
 - Emoji in the body is copied as-is. Target catalog probes are for reactions only.
 
 **Federation**
 
 The receiving instance applies the inbound envelope only when the addressed local channel subscribes.
 
-- Source `#channel` mentions and permalinks are rewritten on the origin (the peer cannot look up source Slack) into a code-ticked `#name (Workspace)`, never a target twin `<#C>`.
-- Inbound remaps `@` mentions from User Mapping, User Directory, and envelope `people` names.
+- Source `#channel` mentions and permalinks are rewritten on the origin by `rewrite_envelope_channel_refs` (the peer cannot look up source Slack) into a code-ticked `#name (Workspace)`, never a target twin `<#C>`.
+- Inbound remaps `@` mentions with `_resolve_mentions_for_federated`, from User Mapping, User Directory, and envelope `people` names. Before that, the peer maps the author and every other person on `people` who has an email.
 - File bytes travel as hashed parts. Apply still uses the same upload path as same-instance.
 - This instance identifies itself with the SHA-256 hex fingerprint of its Ed25519 public key (64 characters), stored as the self row in `instances`. Leftover `SYNCBOT_INSTANCE_ID` is ignored.
 - Inbound federation signs `timestamp + ":" + raw body`. Once the `SyncBot-Federation` User-Agent is present, a missing or malformed header is **400** and a well-formed but untrusted signature is **401**. **404** is for no User-Agent, federation off, an unknown path, an unknown pairing code, or a missing channel/group/sync after a good verify. Pair looks up the pairing code before webhook DNS.
@@ -557,4 +565,4 @@ To keep database and Slack API usage low on Home and User Mapping:
   - Import never creates, joins, or changes an External Connection. It merges by `uid` where possible. SyncChannels and PostMeta in the file follow replace mode. `team_id_to_workspace_id` holds the importing Workspace and the stubs this import may write, and nothing resolves outside it. An existing Group is used only when this Workspace has an active membership in it, and the review names one that is left out. An existing Sync keeps its Group. A Group the import creates gets only this Workspace. A mapping needs both team ids, and one side must be this Workspace.
   - The signer decides which stubs Import writes: any live stub for a file from this instance, and only that peer's stubs for a file from a peer. A file from an instance that is not connected uses a map of only the importing Workspace, calls `restore_migrated_workspace` directly, and does not call `consider_migration_release`. A `connected` or `this_install` import calls `consider_migration_release(team_id)`, and `get_migration_peer_hold` asks every trusted peer with today's `/teams` payload, appending this team when the allowlist omits it. `released` or `no_peer` resumes `pending` Channels. `still_hosted` keeps them `pending` (`waiting_for_uninstall`) until that peer's release arrives. `unreachable` (no answer) and `refused` (a 401, 403, or 404) keep them `pending`, and the DM says what to do. An `active` Channel stays `active`. `peer_still_hosts_team` treats `refused` and `unreachable` as still hosting. `resume_restored_sync_channels` does not ask again for `source="migration"`. Confirm Import has no second choice. The finished DM names the result and anything left out.
   - Other members and their Channels arrive from the connected instance on keep-warm, and only for Workspaces on that host allowlist. Keep-warm does not copy historical PostMeta. After import, Home tab caches for that workspace are invalidated. Public Channels on the imported Workspace pause, rejoin, and resume with notices. The other Channels in the Sync get that same notice when they still have a bot token. An inbound upsert that carries no notice does not invent one.
-- **Convert** — See [Database schema](#database-schema) invariant 2. `/teams` also carries display names, the primary Team ID, and the sending app's name so Remote Workspaces stay fresh. A Workspace whose Team ID left that allowlist is soft-deleted (its Channel rows become `uninstalled`, same retention as Leave Connection) unless it still owns a mixed group here. Keep-warm pushes the current allowlist every 5 minutes **and** a group/sync snapshot of allowlisted local Workspaces plus that peer's stubs so a newly connected instance receives those members and their Channels (import alone only brings the moving Workspace).
+- **Convert** — See [Database schema](#database-schema) invariant 2. `/teams` also carries display names, the primary Team ID, and the sending app's name (`get_app_display_name`) so Remote Workspaces stay fresh. A Workspace whose Team ID left that allowlist is soft-deleted (its Channel rows become `uninstalled`, same retention as Leave Connection) unless it still owns a mixed group here. Keep-warm pushes the current allowlist every 5 minutes **and** a group/sync snapshot of allowlisted local Workspaces plus that peer's stubs so a newly connected instance receives those members and their Channels (import alone only brings the moving Workspace).
